@@ -11,32 +11,35 @@
 
 (coalton-toplevel
 
-  ;; (define-type-alias (Suspend :r) (forall (:a) ((:a -> :r) -> :r)))
+  ;; (repr :transparent)
+  ;; (define-type (Suspend :r)
+  ;;   (Suspend% (forall (:a) ((:a -> :r) -> :r))))
 
-  (repr :transparent)
-  (define-type (Suspend :r)
-    (Suspend% (forall (:a) ((:a -> :r) -> :r))))
+  ;; (repr :transparent)
+  ;; (define-type (GIO :a)
+  ;;   (GIO% (forall (:r) ((:a -> :r) * Suspend :r -> :r))))
+
+  ;; (inline)
+  ;; (declare run% (forall (:r :a) GIO :a * (:a -> :r) * Suspend :r -> :r))
+  ;; (define (run% (GIO% thunk) cont s)
+  ;;   (thunk cont s))
 
   (repr :transparent)
   (define-type (GIO :a)
-    (GIO% (forall (:r) ((:a -> :r) * Suspend :r -> :r))))
+    (GIO% (forall (:r) ((:a -> :r) -> :r))))
 
   (inline)
-  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * Suspend :r -> :r))
-  (define (run% (GIO% thunk) cont s)
-    (thunk cont s))
-  )
+  (declare run% (forall (:r :a) GIO :a * (:a -> :r) -> :r))
+  (define (run% (GIO% thunk) cont)
+    (thunk cont))
 
   (define-instance (Functor GIO)
     (inline)
     (define (map fa->b gio)
       (GIO%
-       (fn (fb->r s)
+       (fn (fb->r)
          (run% gio
-               ƒa.(fb->r (fa->b a))
-               (fn (fb->r_)
-                 (fb->r_ (fa->b a))))
-  )
+               ƒa.(fb->r (fa->b a)))))))
 
   (define-instance (Applicative GIO)
     (inline)
