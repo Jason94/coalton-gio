@@ -5,6 +5,8 @@
    #:io/monad-io
    #:io/term)
   (:local-nicknames
+   (:v #:coalton/vector)
+   (:q #:coalton/queue)
    (:c #:coalton/cell)
    ))
 
@@ -14,71 +16,130 @@
 
 (coalton-toplevel
 
-  ;; (repr :transparent)
-  ;; (define-type (Suspend :r)
-  ;;   (Suspend% (forall (:a) ((:a -> :r) -> :r))))
-
-  ;; (repr :transparent)
-  ;; (define-type (GIO :a)
-  ;;   (GIO% (forall (:r) ((:a -> :r) * Suspend :r -> :r))))
-
-  ;; (inline)
-  ;; (declare run% (forall (:r :a) GIO :a * (:a -> :r) * Suspend :r -> :r))
-  ;; (define (run% (GIO% thunk) cont s)
-  ;;   (thunk cont s))
+  ;;;
+  ;;; Core Types
+  ;;; 
 
   (repr :transparent)
   (define-type (GIO :a)
-    (GIO% (forall (:r) ((:a -> :r) -> :r))))
+    (GIO% (forall (:r) ((:a -> :r)      ;; Call the remaining continuation
+                        * (Void -> :r)  ;; Terminate control to the runner
+                        -> :r))))
 
   (inline)
-  (declare run% (forall (:r :a) GIO :a * (:a -> :r) -> :r))
-  (define (run% (GIO% thunk) cont)
-    (thunk cont))
+  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * (Void -> :r) -> :r))
+  (define (run% (GIO% thunk) cont term)
+    (thunk cont term))
 
+  ;;;
+  ;;; "Runtime"
+  ;;; 
+
+  (declare *scheduler* (q:Queue (GIO Unit)))
+  (define *scheduler* [])
+
+  (inline)
+  (declare schedule% (forall (:s) ((Unit -> :s) -> Void)))
+  (define (schedule% cont)
+    (q:push! (GIO% (fn (_ term)
+                     (cont Unit)
+                     (term)))
+             *scheduler*)
+    (values))
+
+  (inline)
+  (declare schedule-gio% (GIO Unit -> Void))
+  (define (schedule-gio% op)
+    (q:push! op *scheduler*)
+    (values))
+
+  (inline)
+  (declare pop-gio% (Void -> Optional (GIO Unit)))
+  (define (pop-gio%)
+    (q:pop! *scheduler*))
+
+  ;;;
+  ;;; Instances
+  ;;; 
+  
   (define-instance (Functor GIO)
     (inline)
     (define (map fa->b gio)
       (GIO%
-       (fn (fb->r)
+       (fn (fb->r term)
          (run% gio
-               ƒa.(fb->r (fa->b a)))))))
+               ƒa.(fb->r (fa->b a))
+               term)))))
 
   (define-instance (Applicative GIO)
     (inline)
     (define (pure a)
-      (GIO% (fn (cont)
+      (GIO% (fn (cont _)
               (cont a))))
     (inline)
     (define (lifta2 fa-b->c gio-a gio-b)
       (GIO%
-       (fn (fc->r)
+       (fn (fc->r term)
          (run% gio-a
                ƒa.(run% gio-b
-                        ƒb.(fc->r (fa-b->c a b))))))))
+                        ƒb.(fc->r (fa-b->c a b))
+                        term)
+               term)))))
 
   (define-instance (Monad GIO)
     (inline)
     (define (>>= gio-a fa->gio-b)
       (GIO%
-       (fn (fb->r)
+       (fn (fb->r term)
          (run% gio-a
                ƒa.(run% (fa->gio-b a)
-                        ƒb.(fb->r b)))))))
+                        ƒb.(fb->r b)
+                        term)
+               term)))))
 
   (define-instance (MonadIo GIO)
     (inline)
     (define (wrap-io_ thunk)
       (GIO%
-       (fn (fa->r)
+       (fn (fa->r _)
          (fa->r (thunk))))))
 
   (implement-terminal GIO)
 
+  ;;;
+  ;;; Core Functions
+  ;;; 
+
+  (declare yield (GIO Unit))
+  (define yield
+    (GIO%
+     (fn (cont term)
+       (schedule% cont)
+       (term))))
+
   (inline)
-  (declare run-gio! (GIO :a -> :a))
+  (declare fork (GIO Unit -> GIO Unit))
+  (define (fork op)
+    (GIO%
+     (fn (cont _)
+       (schedule-gio% op)
+       (cont Unit))))
+
+  (define-exception GioException
+    DeadlockException)
+  
+  (inline)
+  (declare run-gio! (forall (:a) (GIO :a -> :a)))
   (define (run-gio! op)
-    (run% op id))
+    (rec % ((res (run% op Some ƒ.None)))
+      (match res
+        ((Some a) a)
+        ((None)
+         (match (pop-gio%)
+           ((Some op)
+            (% (run% op ƒ_.None ƒ.None)))
+           ((None)
+            (throw DeadlockException)))))))
 
   )
 
@@ -92,22 +153,10 @@
   (define (main)
     (do-run-gio!
       (write-line "HI")
-      (write-line "GIO")))
+      (fork (write-line "B"))
+      (write-line "GIO")
+      yield))
   )
 
-;;
-;; "Runtime"
-;;
 
-(coalton-toplevel
-  (declare scheduler (c:Cell (List (GIO Unit))))
-  (define scheduler (c:new Nil))
-
-  (declare yield (GIO Unit))
-  (define yield
-    (GIO%
-     (fn (cont)
-       (c:push! scheduler (GIO% cont))
-       (cont Unit))))
-  )
-       
+;; (coalton (main))
