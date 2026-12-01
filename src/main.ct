@@ -20,24 +20,31 @@
   ;;; Core Types
   ;;; 
 
-  (define-type-alias Scheduler (q:Queue (GIO Unit)))
+  (define-type-alias (SuspendedCont :r) 
+    (Void -> :r))
+  
+  (define-type-alias (Scheduler :r)
+    (q:Queue (SuspendedCont :r)))
 
-  (define-struct RuntimeState
-    (scheduler Scheduler))
+  (define-struct (RuntimeState :r)
+    (scheduler (Scheduler :r)))
 
-  (declare new-runtime-state% (Void -> RuntimeState))
+  (declare new-runtime-state% (Void -> RuntimeState :r))
   (define (new-runtime-state%)
     (RuntimeState []))
+
+  (define-type-alias (Terminate :r)
+    (Void -> :r))
   
   (repr :transparent)
   (define-type (GIO :a)
-    (GIO% (forall (:r) ((:a -> :r)      ;; Call the remaining continuation
-                        * (Void -> :r)  ;; Terminate control to the runner
-                        * RuntimeState
+    (GIO% (forall (:r) ((:a -> :r)        ;; Call the remaining continuation
+                        * Terminate :r    ;; Terminate continuation to return control to the runner
+                        * RuntimeState :r
                         -> :r))))
 
   (inline)
-  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * (Void -> :r) * RuntimeState -> :r))
+  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * Terminate :r * RuntimeState :r -> :r))
   (define (run% (GIO% thunk) cont term rs)
     (thunk cont term rs))
 
@@ -46,23 +53,15 @@
   ;;; 
 
   (inline)
-  (declare schedule% (forall (:s) (RuntimeState * (Unit -> :s) -> Void)))
+  (declare schedule% (RuntimeState :r * SuspendedCont :r -> Void))
   (define (schedule% rs cont)
-    (q:push! (GIO% (fn (_ term _)
-                     (cont Unit)
-                     (term)))
+    (q:push! cont
              (.scheduler rs))
     (values))
 
   (inline)
-  (declare schedule-gio% (RuntimeState * GIO Unit -> Void))
-  (define (schedule-gio% rs op)
-    (q:push! op (.scheduler rs))
-    (values))
-
-  (inline)
-  (declare pop-gio% (RuntimeState -> Optional (GIO Unit)))
-  (define (pop-gio% rs)
+  (declare pop-cont% (RuntimeState :r -> Optional (SuspendedCont :r)))
+  (define (pop-cont% rs)
     (q:pop! (.scheduler rs)))
 
   ;;;
@@ -126,15 +125,15 @@
   (define yield
     (GIO%
      (fn (cont term s)
-       (schedule% s cont)
+       (schedule% s ƒ.(cont Unit))
        (term))))
 
   (inline)
   (declare fork (GIO Unit -> GIO Unit))
   (define (fork op)
     (GIO%
-     (fn (cont _ s)
-       (schedule-gio% s op)
+     (fn (cont term s)
+       (schedule% s ƒ.(run% op ƒ_.(term) term s))
        (cont Unit))))
 
   (define-exception GioException
@@ -148,12 +147,11 @@
       (match res
         ((Some a) a)
         ((None)
-         (match (pop-gio% runtime-state)
-           ((Some op)
-            (% (run% op ƒ_.None ƒ.None runtime-state)))
+         (match (pop-cont% runtime-state)
+           ((Some cont)
+            (% (cont)))
            ((None)
             (throw DeadlockException)))))))
-
   )
 
 (defmacro do-run-gio! (cl:&body body)
@@ -167,9 +165,10 @@
     (do-run-gio!
       (write-line "HI")
       (fork (write-line "B"))
+      yield
       (write-line "GIO")
       yield))
   )
 
 
-;; (coalton (main))
+(coalton (main))
