@@ -3,7 +3,10 @@
    #:coalton
    #:coalton-prelude
    #:io/monad-io
-   #:io/term))
+   #:io/term)
+  (:local-nicknames
+   (:c #:coalton/cell)
+   ))
 
 (cl:in-package #:coalton-gio)
 
@@ -91,3 +94,20 @@
       (write-line "HI")
       (write-line "GIO")))
   )
+
+;;
+;; "Runtime"
+;;
+
+(coalton-toplevel
+  (declare scheduler (c:Cell (List (GIO Unit))))
+  (define scheduler (c:new Nil))
+
+  (declare yield (GIO Unit))
+  (define yield
+    (GIO%
+     (fn (cont)
+       (c:push! scheduler (GIO% cont))
+       (cont Unit))))
+  )
+       
