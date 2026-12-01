@@ -1,0 +1,90 @@
+(cl:defpackage #:coalton-gio
+  (:use
+   #:coalton
+   #:coalton-prelude
+   #:io/monad-io
+   #:io/term))
+
+(cl:in-package #:coalton-gio)
+
+(named-readtables:in-readtable coalton:coalton)
+
+(coalton-toplevel
+
+  ;; (define-type-alias (Suspend :r) (forall (:a) ((:a -> :r) -> :r)))
+
+  (repr :transparent)
+  (define-type (Suspend :r)
+    (Suspend% (forall (:a) ((:a -> :r) -> :r))))
+
+  (repr :transparent)
+  (define-type (GIO :a)
+    (GIO% (forall (:r) ((:a -> :r) * Suspend :r -> :r))))
+
+  (inline)
+  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * Suspend :r -> :r))
+  (define (run% (GIO% thunk) cont s)
+    (thunk cont s))
+  )
+
+  (define-instance (Functor GIO)
+    (inline)
+    (define (map fa->b gio)
+      (GIO%
+       (fn (fb->r s)
+         (run% gio
+               ƒa.(fb->r (fa->b a))
+               (fn (fb->r_)
+                 (fb->r_ (fa->b a))))
+  )
+
+  (define-instance (Applicative GIO)
+    (inline)
+    (define (pure a)
+      (GIO% (fn (cont)
+              (cont a))))
+    (inline)
+    (define (lifta2 fa-b->c gio-a gio-b)
+      (GIO%
+       (fn (fc->r)
+         (run% gio-a
+               ƒa.(run% gio-b
+                        ƒb.(fc->r (fa-b->c a b))))))))
+
+  (define-instance (Monad GIO)
+    (inline)
+    (define (>>= gio-a fa->gio-b)
+      (GIO%
+       (fn (fb->r)
+         (run% gio-a
+               ƒa.(run% (fa->gio-b a)
+                        ƒb.(fb->r b)))))))
+
+  (define-instance (MonadIo GIO)
+    (inline)
+    (define (wrap-io_ thunk)
+      (GIO%
+       (fn (fa->r)
+         (fa->r (thunk))))))
+
+  (implement-terminal GIO)
+
+  (inline)
+  (declare run-gio! (GIO :a -> :a))
+  (define (run-gio! op)
+    (run% op id))
+
+  )
+
+(defmacro do-run-gio! (cl:&body body)
+  `(run-gio!
+    (do
+     ,@body)))
+
+(coalton-toplevel
+  (declare main (Void -> Unit))
+  (define (main)
+    (do-run-gio!
+      (write-line "HI")
+      (write-line "GIO")))
+  )
