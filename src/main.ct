@@ -20,43 +20,50 @@
   ;;; Core Types
   ;;; 
 
+  (define-type-alias Scheduler (q:Queue (GIO Unit)))
+
+  (define-struct RuntimeState
+    (scheduler Scheduler))
+
+  (declare new-runtime-state% (Void -> RuntimeState))
+  (define (new-runtime-state%)
+    (RuntimeState []))
+  
   (repr :transparent)
   (define-type (GIO :a)
     (GIO% (forall (:r) ((:a -> :r)      ;; Call the remaining continuation
                         * (Void -> :r)  ;; Terminate control to the runner
+                        * RuntimeState
                         -> :r))))
 
   (inline)
-  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * (Void -> :r) -> :r))
-  (define (run% (GIO% thunk) cont term)
-    (thunk cont term))
+  (declare run% (forall (:r :a) GIO :a * (:a -> :r) * (Void -> :r) * RuntimeState -> :r))
+  (define (run% (GIO% thunk) cont term rs)
+    (thunk cont term rs))
 
   ;;;
   ;;; "Runtime"
   ;;; 
 
-  (declare *scheduler* (q:Queue (GIO Unit)))
-  (define *scheduler* [])
-
   (inline)
-  (declare schedule% (forall (:s) ((Unit -> :s) -> Void)))
-  (define (schedule% cont)
-    (q:push! (GIO% (fn (_ term)
+  (declare schedule% (forall (:s) (RuntimeState * (Unit -> :s) -> Void)))
+  (define (schedule% rs cont)
+    (q:push! (GIO% (fn (_ term _)
                      (cont Unit)
                      (term)))
-             *scheduler*)
+             (.scheduler rs))
     (values))
 
   (inline)
-  (declare schedule-gio% (GIO Unit -> Void))
-  (define (schedule-gio% op)
-    (q:push! op *scheduler*)
+  (declare schedule-gio% (RuntimeState * GIO Unit -> Void))
+  (define (schedule-gio% rs op)
+    (q:push! op (.scheduler rs))
     (values))
 
   (inline)
-  (declare pop-gio% (Void -> Optional (GIO Unit)))
-  (define (pop-gio%)
-    (q:pop! *scheduler*))
+  (declare pop-gio% (RuntimeState -> Optional (GIO Unit)))
+  (define (pop-gio% rs)
+    (q:pop! (.scheduler rs)))
 
   ;;;
   ;;; Instances
@@ -66,42 +73,47 @@
     (inline)
     (define (map fa->b gio)
       (GIO%
-       (fn (fb->r term)
+       (fn (fb->r term s)
          (run% gio
                ƒa.(fb->r (fa->b a))
-               term)))))
+               term
+               s)))))
 
   (define-instance (Applicative GIO)
     (inline)
     (define (pure a)
-      (GIO% (fn (cont _)
+      (GIO% (fn (cont _ _)
               (cont a))))
     (inline)
     (define (lifta2 fa-b->c gio-a gio-b)
       (GIO%
-       (fn (fc->r term)
+       (fn (fc->r term s)
          (run% gio-a
                ƒa.(run% gio-b
                         ƒb.(fc->r (fa-b->c a b))
-                        term)
-               term)))))
+                        term
+                        s)
+               term
+               s)))))
 
   (define-instance (Monad GIO)
     (inline)
     (define (>>= gio-a fa->gio-b)
       (GIO%
-       (fn (fb->r term)
+       (fn (fb->r term s)
          (run% gio-a
                ƒa.(run% (fa->gio-b a)
                         ƒb.(fb->r b)
-                        term)
-               term)))))
+                        term
+                        s)
+               term
+               s)))))
 
   (define-instance (MonadIo GIO)
     (inline)
     (define (wrap-io_ thunk)
       (GIO%
-       (fn (fa->r _)
+       (fn (fa->r _ _)
          (fa->r (thunk))))))
 
   (implement-terminal GIO)
@@ -113,16 +125,16 @@
   (declare yield (GIO Unit))
   (define yield
     (GIO%
-     (fn (cont term)
-       (schedule% cont)
+     (fn (cont term s)
+       (schedule% s cont)
        (term))))
 
   (inline)
   (declare fork (GIO Unit -> GIO Unit))
   (define (fork op)
     (GIO%
-     (fn (cont _)
-       (schedule-gio% op)
+     (fn (cont _ s)
+       (schedule-gio% s op)
        (cont Unit))))
 
   (define-exception GioException
@@ -131,13 +143,14 @@
   (inline)
   (declare run-gio! (forall (:a) (GIO :a -> :a)))
   (define (run-gio! op)
-    (rec % ((res (run% op Some ƒ.None)))
+    (let runtime-state = (new-runtime-state%))
+    (rec % ((res (run% op Some ƒ.None runtime-state)))
       (match res
         ((Some a) a)
         ((None)
-         (match (pop-gio%)
+         (match (pop-gio% runtime-state)
            ((Some op)
-            (% (run% op ƒ_.None ƒ.None)))
+            (% (run% op ƒ_.None ƒ.None runtime-state)))
            ((None)
             (throw DeadlockException)))))))
 
