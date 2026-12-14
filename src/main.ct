@@ -5,6 +5,7 @@
    #:io/monad-io
    #:io/conc/mvar
    #:io/term)
+  ; DEBUG IMPORT
   (:import-from #:io/io-impl/io-runtime/runtime
    #:write-line-sync%)
   (:local-nicknames
@@ -15,6 +16,7 @@
    (:lp #:coalton/experimental/do-control-loops)
    (:io #:io/simple-io)
    (:wp #:io/conc/worker-pool)
+   (:t #:io/thread)
    ))
 
 (cl:in-package #:coalton-gio)
@@ -164,7 +166,7 @@
         ((None)
          (pure Unit)))))
 
-  ;; TODO: Handle shutting down the pool, somehow
+  ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
   (declare run-gio! (forall (:a) (GIO :a -> :a)))
   (define (run-gio! op)
@@ -176,7 +178,10 @@
        pool
        (fn ()
         (run% op Some ƒ.None runtime-state)))
-      (take-mvar result)))
+      (result <- (take-mvar result))
+      (wp:request-shutdown pool)
+      (t:await pool)
+      (pure result)))
   )
 
 (defmacro do-run-gio! (cl:&body body)
@@ -189,13 +194,15 @@
   (define (main)
     (do-run-gio!
       (write-line "HI")
-      (lp:do-loop-times (i 10)
+      (lp:do-loop-times (i 4)
         (fork
          (wrap-io
           (write-line-sync% (f:format f:Str "FORKED: ~a~%" i))
           Unit)))
       yield
-      (write-line "BYE")))
+      (wrap-io
+       (write-line-sync% "BYE")
+       Unit)))
   )
 
 
