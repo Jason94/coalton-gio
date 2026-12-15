@@ -40,28 +40,37 @@
   (define-type (GIO :a)
     (GIO% (forall (:r :q) ((:a -> :r)           ;; Call the remaining continuation
                            * Terminate :r       ;; Terminate continuation to return control to the runner
-                           * RuntimeState :r :q
+                           * RuntimeState :q
                            -> :r))))
 
   (inline)
-  (declare run% (forall (:a :r :q) GIO :a * (:a -> :r) * Terminate :r * RuntimeState :r :q -> :r))
+  (declare run% (forall (:a :r :q) GIO :a * (:a -> :r) * Terminate :r * RuntimeState :q -> :r))
   (define (run% (GIO% thunk) cont term rs)
     (thunk cont term rs))
-  )
 
 ;;;
 ;;; GThread
 ;;; 
 
-(coalton-toplevel
   ;; TODO: Replace with an optimized CL struct
-  (define-struct (GThread :r)
-    (cont (c:Cell (SuspendedCont :r))))
+  (define-struct GThread
+    (cont (c:Cell Anything)))
     
   (inline)
-  (declare new-gthread (SuspendedCont :r -> GThread :r))
+  (declare new-gthread (SuspendedCont :r -> GThread))
   (define (new-gthread cont)
-    (GThread (c:new cont)))
+    (GThread (to-anythingC (c:new cont))))
+
+  (inline)
+  (declare read-cont% (GThread -> SuspendedCont :r))
+  (define (read-cont% t)
+    (c:read (from-anythingC (.cont t))))
+
+  (inline)
+  (declare write-cont% (GThread * SuspendedCont :r -> Void))
+  (define (write-cont% t cont)
+    (c:write! (.cont t) (to-anything cont))
+    (values))
  )
 
 ;;;
@@ -70,15 +79,15 @@
 
 (coalton-toplevel
   
-  (define-type-alias (RuntimePool :r)
-    (wp:WorkerPool (GThread :r) io:IoRuntime))
+  (define-type-alias RuntimePool
+    (wp:WorkerPool GThread io:IoRuntime))
   
   ;; TODO: Remove the result from this and simplify the type signature
-  (define-struct (RuntimeState :r :q)
-    (scheduler-pool (RuntimePool :r))
+  (define-struct (RuntimeState :q)
+    (scheduler-pool RuntimePool)
     (result (MVar :q)))
 
-  (declare new-runtime-state% (RuntimePool :r * MVar :q -> RuntimeState :r :q))
+  (declare new-runtime-state% (RuntimePool * MVar :q -> RuntimeState :q))
   (define (new-runtime-state% pool result)
     (RuntimeState pool result))
   )
@@ -92,16 +101,16 @@
   ;; Current GThread must use type-erasure because Coalton dynamic variables can't switch
   ;; between type parameters.
 
-  (declare *current-gthread* (GThread Anything))
-  (define *current-gthread* (noinline (cl-nilC)))
+  (declare *current-gthread* GThread)
+  (define *current-gthread* (noinline (from-anything cl-nil)))
 
   (inline)
-  (declare current-gthread% (Void -> GThread :a))
+  (declare current-gthread% (Void -> GThread))
   (define (current-gthread%)
-    (from-anythingC *current-gthread*))
+    *current-gthread*)
   
   (inline)
-  (declare schedule% (RuntimeState :r :a * GThread :r -> Void))
+  (declare schedule% (RuntimeState :a * GThread -> Void))
   (define (schedule% rs t)
     (run-unsafe!
      (the (io:IO Unit)
@@ -109,13 +118,13 @@
     (values))
 
   (inline)
-  (declare schedule-cont% (RuntimeState :r :a * SuspendedCont :r -> Void))
+  (declare schedule-cont% (RuntimeState :a * SuspendedCont :r -> Void))
   (define (schedule-cont% rs cont)
     "Schedule `cont` packaged in the current GThread.
 
 WARNING: Transfers ownership of the current GThread into the scheduler!"
     (let t = (current-gthread%))
-    (let _ = (c:write! (.cont t) cont))
+    (write-cont% t cont)
     (schedule% rs t))
 
   ;;;
@@ -183,23 +192,24 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
        (term))))
 
   (inline)
-  (declare fork (GIO Unit -> GIO Unit))
+  (declare fork (GIO :a -> GIO GThread))
   (define (fork op)
     (GIO%
      (fn (cont term s)
-       (schedule% s (new-gthread
-                     ƒ.(run% op ƒ_.(term) term s)))
-       (cont Unit))))
+       (let t = (new-gthread
+                 ƒ.(run% op ƒ_.(term) term s)))
+       (schedule% s t)
+       (cont t))))
 
   (define-exception GioException
     DeadlockException)
 
   (inline)
-  (declare run-op% (MVar :a -> (GThread (Optional :a) -> io:IO Unit)))
+  (declare run-op% (MVar :a -> (GThread -> io:IO Unit)))
   (define (run-op% result)
     (fn (t)
-      (dynamic-bind ((*current-gthread* (to-anythingC t)))
-        (let cont = (c:read (.cont t)))
+      (dynamic-bind ((*current-gthread* t))
+        (let cont = (read-cont% t))
         (match (cont)
           ((Some a)
            (put-mvar result a))
@@ -212,7 +222,8 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
   (define (run-gio! op)
     (io:do-run-io!
       (result <- new-empty-mvar)
-      (pool <- (wp:new-worker-pool (run-op% result)))
+      (pool <- (wp:new-worker-pool (run-op% result)
+                                   :n-threads 1))
       (runtime-state <- (wrap-io (new-runtime-state% pool result)))
       (wp:submit-task
        pool
@@ -236,10 +247,12 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
     (do-run-gio!
       (write-line "HI")
       (lp:do-loop-times (i 4)
-        (fork
-         (wrap-io
-          (write-line-sync% (f:format f:Str "FORKED: ~a~%" i))
-          Unit)))
+        (_ <-
+          (fork
+           (wrap-io
+            (write-line-sync% (f:format f:Str "FORKED: ~a~%" i))
+            Unit)))
+        (pure Unit))
       yield
       (wrap-io
        (write-line-sync% "BYE")
