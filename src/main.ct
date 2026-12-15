@@ -2,6 +2,7 @@
   (:use
    #:coalton
    #:coalton-prelude
+   #:io/utils
    #:io/monad-io
    #:io/conc/mvar
    #:io/term)
@@ -31,21 +32,6 @@
 
   (define-type-alias (SuspendedCont :r) 
     (Void -> :r))
-  
-  ;; (define-type-alias (Scheduler :r)
-  ;;   (q:Queue (SuspendedCont :r)))
-
-  (define-type-alias (RuntimePool :r)
-    (wp:WorkerPool (SuspendedCont :r) io:IoRuntime))
-  
-  ;; TODO: Remove the result from this and simplify the type signature
-  (define-struct (RuntimeState :r :q)
-    (scheduler-pool (RuntimePool :r))
-    (result (MVar :q)))
-
-  (declare new-runtime-state% (RuntimePool :r * MVar :q -> RuntimeState :r :q))
-  (define (new-runtime-state% pool result)
-    (RuntimeState pool result))
 
   (define-type-alias (Terminate :r)
     (Void -> :r))
@@ -63,23 +49,74 @@
     (thunk cont term rs))
   )
 
+;;;
+;;; GThread
+;;; 
+
 (coalton-toplevel
-  ;;;
-  ;;; "Runtime"
-  ;;; 
+  ;; TODO: Replace with an optimized CL struct
+  (define-struct (GThread :r)
+    (cont (c:Cell (SuspendedCont :r))))
+    
+  (inline)
+  (declare new-gthread (SuspendedCont :r -> GThread :r))
+  (define (new-gthread cont)
+    (GThread (c:new cont)))
+ )
+
+;;;
+;;; Runtime Types
+;;; 
+
+(coalton-toplevel
+  
+  (define-type-alias (RuntimePool :r)
+    (wp:WorkerPool (GThread :r) io:IoRuntime))
+  
+  ;; TODO: Remove the result from this and simplify the type signature
+  (define-struct (RuntimeState :r :q)
+    (scheduler-pool (RuntimePool :r))
+    (result (MVar :q)))
+
+  (declare new-runtime-state% (RuntimePool :r * MVar :q -> RuntimeState :r :q))
+  (define (new-runtime-state% pool result)
+    (RuntimeState pool result))
+  )
+
+;;;
+;;; Runtime Implementation
+;;; 
+
+(coalton-toplevel
+
+  ;; Current GThread must use type-erasure because Coalton dynamic variables can't switch
+  ;; between type parameters.
+
+  (declare *current-gthread* (GThread Anything))
+  (define *current-gthread* (noinline (cl-nilC)))
 
   (inline)
-  (declare schedule% (RuntimeState :r :a * SuspendedCont :r -> Void))
-  (define (schedule% rs cont)
+  (declare current-gthread% (Void -> GThread :a))
+  (define (current-gthread%)
+    (from-anythingC *current-gthread*))
+  
+  (inline)
+  (declare schedule% (RuntimeState :r :a * GThread :r -> Void))
+  (define (schedule% rs t)
     (run-unsafe!
      (the (io:IO Unit)
-          (wp:submit-task (.scheduler-pool rs) cont)))
+          (wp:submit-task (.scheduler-pool rs) t)))
     (values))
 
-  ;; (inline)
-  ;; (declare pop-cont% (RuntimeState :r -> Optional (SuspendedCont :r)))
-  ;; (define (pop-cont% rs)
-  ;;   (q:pop! (.scheduler rs)))
+  (inline)
+  (declare schedule-cont% (RuntimeState :r :a * SuspendedCont :r -> Void))
+  (define (schedule-cont% rs cont)
+    "Schedule `cont` packaged in the current GThread.
+
+WARNING: Transfers ownership of the current GThread into the scheduler!"
+    (let t = (current-gthread%))
+    (let _ = (c:write! (.cont t) cont))
+    (schedule% rs t))
 
   ;;;
   ;;; Instances
@@ -142,7 +179,7 @@
   (define yield
     (GIO%
      (fn (cont term s)
-       (schedule% s ƒ.(cont Unit))
+       (schedule-cont% s ƒ.(cont Unit))
        (term))))
 
   (inline)
@@ -150,21 +187,24 @@
   (define (fork op)
     (GIO%
      (fn (cont term s)
-       (schedule% s ƒ.(run% op ƒ_.(term) term s))
+       (schedule% s (new-gthread
+                     ƒ.(run% op ƒ_.(term) term s)))
        (cont Unit))))
 
   (define-exception GioException
     DeadlockException)
 
   (inline)
-  (declare run-op% (MVar :a -> (SuspendedCont (Optional :a) -> io:IO Unit)))
+  (declare run-op% (MVar :a -> (GThread (Optional :a) -> io:IO Unit)))
   (define (run-op% result)
-    (fn (cont)
-      (match (cont)
-        ((Some a)
-         (put-mvar result a))
-        ((None)
-         (pure Unit)))))
+    (fn (t)
+      (dynamic-bind ((*current-gthread* (to-anythingC t)))
+        (let cont = (c:read (.cont t)))
+        (match (cont)
+          ((Some a)
+           (put-mvar result a))
+          ((None)
+           (pure Unit))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -176,8 +216,9 @@
       (runtime-state <- (wrap-io (new-runtime-state% pool result)))
       (wp:submit-task
        pool
-       (fn ()
-        (run% op Some ƒ.None runtime-state)))
+       (new-gthread
+        (fn ()
+          (run% op Some ƒ.None runtime-state))))
       (result <- (take-mvar result))
       (wp:request-shutdown pool)
       (t:await pool)
