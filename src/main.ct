@@ -37,6 +37,19 @@
   (define-type-alias (Terminate :r)
     (Void -> :r))
   
+  ;; TODO: Replace with an optimized CL struct
+  (define-struct GThread
+    (cont (c:Cell Anything))
+    (stopped? (a:Atomic Boolean)))
+
+  ;; TODO: Remove the result from this and simplify the type signature
+  (define-struct (RuntimeState :q)
+    (scheduler-pool RuntimePool)
+    (result (MVar :q)))
+
+  (define-type-alias RuntimePool
+    (wp:WorkerPool GThread io:IoRuntime))
+
   (repr :transparent)
   (define-type (GIO :a)
     (GIO% (forall (:r :q) ((:a -> :r)           ;; Call the remaining continuation
@@ -48,15 +61,13 @@
   (declare run% (forall (:a :r :q) GIO :a * (:a -> :r) * Terminate :r * RuntimeState :q -> :r))
   (define (run% (GIO% thunk) cont term rs)
     (thunk cont term rs))
+  )
 
 ;;;
 ;;; GThread
 ;;; 
 
-  ;; TODO: Replace with an optimized CL struct
-  (define-struct GThread
-    (cont (c:Cell Anything))
-    (stopped? (a:Atomic Boolean)))
+(coalton-toplevel
     
   (inline)
   (declare new-gthread (SuspendedCont :r -> GThread))
@@ -87,21 +98,10 @@
   (declare stopped?% (GThread -> Boolean))
   (define (stopped?% t)
     (a:read (.stopped? t)))
- )
 
-;;;
-;;; Runtime Types
-;;; 
-
-(coalton-toplevel
-  
-  (define-type-alias RuntimePool
-    (wp:WorkerPool GThread io:IoRuntime))
-  
-  ;; TODO: Remove the result from this and simplify the type signature
-  (define-struct (RuntimeState :q)
-    (scheduler-pool RuntimePool)
-    (result (MVar :q)))
+  ;;;
+  ;;; Runtime Types
+  ;;; 
 
   (declare new-runtime-state% (RuntimePool * MVar :q -> RuntimeState :q))
   (define (new-runtime-state% pool result)
