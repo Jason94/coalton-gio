@@ -15,6 +15,7 @@
    (:c #:coalton/cell)
    (:f #:coalton/format)
    (:lp #:coalton/experimental/do-control-loops)
+   (:a #:io/utilities/atomics)
    (:io #:io/simple-io)
    (:wp #:io/conc/worker-pool)
    (:t #:io/thread)
@@ -54,12 +55,14 @@
 
   ;; TODO: Replace with an optimized CL struct
   (define-struct GThread
-    (cont (c:Cell Anything)))
+    (cont (c:Cell Anything))
+    (stopped? (a:Atomic Boolean)))
     
   (inline)
   (declare new-gthread (SuspendedCont :r -> GThread))
   (define (new-gthread cont)
-    (GThread (to-anythingC (c:new cont))))
+    (GThread (to-anythingC (c:new cont))
+             (a:new False)))
 
   (inline)
   (declare read-cont% (GThread -> SuspendedCont :r))
@@ -71,6 +74,19 @@
   (define (write-cont% t cont)
     (c:write! (.cont t) (to-anything cont))
     (values))
+
+  (inline)
+  (declare set-stopped% (GThread -> Void))
+  (define (set-stopped% t)
+    (a:compare-and-swap (.stopped? t)
+                        False
+                        True)
+    (values))
+
+  (inline)
+  (declare stopped?% (GThread -> Boolean))
+  (define (stopped?% t)
+    (a:read (.stopped? t)))
  )
 
 ;;;
@@ -201,20 +217,24 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
        (schedule% s t)
        (cont t))))
 
-  (define-exception GioException
-    DeadlockException)
+  (inline)
+  (declare stop (GThread -> GIO Unit))
+  (define (stop t)
+    (wrap-io (set-stopped% t) Unit))
 
   (inline)
   (declare run-op% (MVar :a -> (GThread -> io:IO Unit)))
   (define (run-op% result)
     (fn (t)
-      (dynamic-bind ((*current-gthread* t))
-        (let cont = (read-cont% t))
-        (match (cont)
-          ((Some a)
-           (put-mvar result a))
-          ((None)
-           (pure Unit))))))
+      (if (stopped?% t)
+          (pure Unit)
+          (dynamic-bind ((*current-gthread* t))
+            (let cont = (read-cont% t))
+            (match (cont)
+              ((Some a)
+               (put-mvar result a))
+              ((None)
+               (pure Unit)))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -247,11 +267,12 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
     (do-run-gio!
       (write-line "HI")
       (lp:do-loop-times (i 4)
-        (_ <-
+        (t <-
           (fork
            (wrap-io
             (write-line-sync% (f:format f:Str "FORKED: ~a~%" i))
             Unit)))
+        (stop t)
         (pure Unit))
       yield
       (wrap-io
