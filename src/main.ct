@@ -2,7 +2,9 @@
   (:use
    #:coalton
    #:coalton-prelude
+   #:coalton/experimental/do-control-core
    #:io/utils
+   #:io/threads-exceptions
    #:io/monad-io
    #:io/conc/mvar
    #:io/term)
@@ -14,8 +16,11 @@
    (:q #:coalton/queue)
    (:c #:coalton/cell)
    (:f #:coalton/format)
+   (:ty #:coalton/types)
    (:lp #:coalton/experimental/do-control-loops)
    (:a #:io/utilities/atomics)
+   (:bt #:io/utilities/bt-compat)
+   (:bt2 #:bordeaux-threads-2)
    (:io #:io/simple-io)
    (:wp #:io/conc/worker-pool)
    (:t #:io/thread)
@@ -39,8 +44,9 @@
   
   ;; TODO: Replace with an optimized CL struct
   (define-struct GThread
-    (cont (c:Cell Anything))
-    (stopped? (a:Atomic Boolean)))
+    (cont           (c:Cell Anything))
+    (running-thread (a:Atomic (Optional io:IoThread)))
+    (stopped?       (a:Atomic Boolean)))
 
   ;; TODO: Remove the result from this and simplify the type signature
   (define-struct (RuntimeState :q)
@@ -72,7 +78,9 @@
   (inline)
   (declare new-gthread (SuspendedCont :r -> GThread))
   (define (new-gthread cont)
+    "Create a new GThread. Assumes not running on any worker thread."
     (GThread (to-anythingC (c:new cont))
+             (a:new None)
              (a:new False)))
 
   (inline)
@@ -125,24 +133,6 @@
   (define (current-gthread%)
     *current-gthread*)
   
-  (inline)
-  (declare schedule% (RuntimeState :a * GThread -> Void))
-  (define (schedule% rs t)
-    (run-unsafe!
-     (the (io:IO Unit)
-          (wp:submit-task (.scheduler-pool rs) t)))
-    (values))
-
-  (inline)
-  (declare schedule-cont% (RuntimeState :a * SuspendedCont :r -> Void))
-  (define (schedule-cont% rs cont)
-    "Schedule `cont` packaged in the current GThread.
-
-WARNING: Transfers ownership of the current GThread into the scheduler!"
-    (let t = (current-gthread%))
-    (write-cont% t cont)
-    (schedule% rs t))
-
   ;;;
   ;;; Instances
   ;;;
@@ -197,7 +187,106 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
   (implement-terminal GIO)
 
   ;;;
-  ;;; Core Functions
+  ;;; Runtime
+  ;;; 
+
+  (inline)
+  (declare take-ownership% (GThread -> Void))
+  (define (take-ownership% gtd)
+    (let t = (t:current-thread! (the (ty:Proxy io:IoRuntime) ty:Proxy)))
+    ;; TODO: Raise if this fails, because the runtime should never attempt to claim an
+    ;; owned GThread
+    (a:compare-and-swap (.running-thread gtd) None (Some t))
+    (values))
+
+  (inline)
+  (declare relinquish-ownership% (GThread -> Void))
+  (define (relinquish-ownership% gtd)
+    (a:atomic-write (.running-thread gtd) None)
+    (values))
+
+  (inline)
+  (declare relinquish-ownership-safe% (GThread * io:IoThread -> Void))
+  (define (relinquish-ownership-safe% gtd t)
+    (a:compare-and-swap (.running-thread gtd) (Some t) None)
+    (values))
+
+  (inline)
+  (declare schedule% (RuntimeState :a * GThread -> Void))
+  (define (schedule% rs t)
+    (relinquish-ownership% t)
+    (run-unsafe!
+     (the (io:IO Unit)
+          (wp:submit-task (.scheduler-pool rs) t)))
+    (values))
+
+  (inline)
+  (declare schedule-cont% (RuntimeState :a * SuspendedCont :r -> Void))
+  (define (schedule-cont% rs cont)
+    "Schedule `cont` packaged in the current GThread.
+
+WARNING: Transfers ownership of the current GThread into the scheduler!"
+    (let t = (current-gthread%))
+    (write-cont% t cont)
+    (schedule% rs t))
+
+  
+  (inline)
+  (declare run-op% (MVar :a -> (GThread -> io:IO Unit)))
+  (define (run-op% result)
+    ;; CONCURRENT:
+    ;; - Takes ownership of GThread before checking Stopped, to catch race condition
+    ;;   where GThread is stopped after runner has checked stopped but before it has
+    ;;   taken ownership.
+    ;; TODO: Optimize this by creating an enclosed return option for the scheduler
+    ;; pool, to persist state in a worker thread.
+    (fn (t)
+      (wrap-io
+       (catch (run-unsafe!
+               (the (io:IO Unit)
+                    (do
+                     (wrap-io (take-ownership% t) Unit)
+                     (if (stopped?% t)
+                         (pure Unit)
+                         (dynamic-bind ((*current-gthread* t))
+                           (let cont = (read-cont% t))
+                           (do-match (cont)
+                             ((Some a)
+                              (wrap-io
+                               (let worker-t = (t:current-thread! (the (ty:Proxy io:IoRuntime) ty:Proxy)))
+                               (relinquish-ownership-safe% t worker-t)
+                               Unit)
+                              (put-mvar result a))
+                             ((None)
+                              (wrap-io
+                               (let worker-t = (t:current-thread! (the (ty:Proxy io:IoRuntime) ty:Proxy)))
+                               (relinquish-ownership-safe% t worker-t)
+                               Unit)
+                              (pure Unit))))))))
+         ((InterruptCurrentThread _)
+          Unit)))))
+
+  ;; TODO: Handle shutting down the pool, more gracefully
+  (inline)
+  (declare run-gio! (forall (:a) (GIO :a -> :a)))
+  (define (run-gio! op)
+    (io:do-run-io!
+      (result <- new-empty-mvar)
+      (pool <- (wp:new-worker-pool (run-op% result)
+                                   :n-threads 4))
+      (runtime-state <- (wrap-io (new-runtime-state% pool result)))
+      (wp:submit-task
+       pool
+       (new-gthread
+        (fn ()
+          (run% op Some ƒ.None runtime-state))))
+      (result <- (take-mvar result))
+      (wp:request-shutdown pool)
+      (t:await pool)
+      (pure result)))
+
+  ;;;
+  ;;; Runtime Operations
   ;;; 
 
   (declare yield (GIO Unit))
@@ -220,40 +309,22 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
   (inline)
   (declare stop (GThread -> GIO Unit))
   (define (stop t)
-    (wrap-io (set-stopped% t) Unit))
+    (wrap-io
+     (set-stopped% t)
+     (match (a:read (.running-thread t))
+       ((None)
+        Unit)
+       ((Some worker-iot)
+        (let worker-raw = (c:read (.handle worker-iot)))
+        (match worker-raw
+          ((None)
+           (error "Worker IoThread should always have a native lisp thread"))
+          ((Some worker-raw)
+           (lisp (-> :a) (worker-raw)
+             (bt2:error-in-thread worker-raw
+                                  (InterruptCurrentThread "")))
+           Unit))))))
 
-  (inline)
-  (declare run-op% (MVar :a -> (GThread -> io:IO Unit)))
-  (define (run-op% result)
-    (fn (t)
-      (if (stopped?% t)
-          (pure Unit)
-          (dynamic-bind ((*current-gthread* t))
-            (let cont = (read-cont% t))
-            (match (cont)
-              ((Some a)
-               (put-mvar result a))
-              ((None)
-               (pure Unit)))))))
-
-  ;; TODO: Handle shutting down the pool, more gracefully
-  (inline)
-  (declare run-gio! (forall (:a) (GIO :a -> :a)))
-  (define (run-gio! op)
-    (io:do-run-io!
-      (result <- new-empty-mvar)
-      (pool <- (wp:new-worker-pool (run-op% result)
-                                   :n-threads 1))
-      (runtime-state <- (wrap-io (new-runtime-state% pool result)))
-      (wp:submit-task
-       pool
-       (new-gthread
-        (fn ()
-          (run% op Some ƒ.None runtime-state))))
-      (result <- (take-mvar result))
-      (wp:request-shutdown pool)
-      (t:await pool)
-      (pure result)))
   )
 
 (defmacro do-run-gio! (cl:&body body)
@@ -269,9 +340,16 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
       (lp:do-loop-times (i 4)
         (t <-
           (fork
-           (wrap-io
-            (write-line-sync% (f:format f:Str "FORKED: ~a~%" i))
-            Unit)))
+           (lp:do-loop-while
+             (write-line (f:format f:Str "FORKED: ~a~%" i))
+             (wrap-io
+              (lisp (-> :a) ()
+                (cl:sleep 0.0005)))
+             (pure True))))
+        (wrap-io
+         (lisp (-> :a) ()
+           (cl:sleep 0.001))
+         Unit)
         (stop t)
         (pure Unit))
       yield
