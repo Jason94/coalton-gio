@@ -351,7 +351,8 @@ Sets `waiter.cont` regardless."
     (fn (tbox)
       (let (GThreadBox t) = tbox)
       (do
-       (wrap-io (take-ownership% tbox) Unit)
+       (unit-io
+        (take-ownership% tbox))
 
        (result <-
         (wrap-io
@@ -364,9 +365,8 @@ Sets `waiter.cont` regardless."
            ((GInterrupt)
             Stopped))))
 
-       (wrap-io
-        (relinquish-ownership% tbox)
-        Unit)
+       (unit-io
+        (relinquish-ownership% tbox))
        (result <-
          (wrap-io
           (if (stopped?% t)
@@ -374,24 +374,20 @@ Sets `waiter.cont` regardless."
               result)))
        (do-match result
          ((RequestSchedule cont)
-          (wrap-io
-           (schedule-cont% rs t cont)
-           Unit))
+          (unit-io
+           (schedule-cont% rs t cont)))
          ((Finished val)
-          (wrap-io
+          (unit-io
            (let waiters = (try-completed% t val))
            (foreach (w waiters)
-             (schedule% rs w))
-           Unit))
+             (schedule% rs w))))
          ((JoinResult target-box cont)
-          (wrap-io
+          (unit-io
            (when (not (wait-on% target-box t cont))
-             (schedule-cont% rs t cont))
-           Unit))
+             (schedule-cont% rs t cont))))
          ((Stopped)
-          (wrap-io
-           (cancel-and-notify% rs t)
-           Unit))))))
+          (unit-io
+           (cancel-and-notify% rs t)))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -402,7 +398,7 @@ Sets `waiter.cont` regardless."
       (runtime-state <- (wrap-io (new-runtime-state%)))
       (pool <- (wp:new-worker-pool (run-op% runtime-state)
                                    :n-threads 4))
-      (wrap-io (set-rs-pool! runtime-state pool) Unit)
+      (unit-io (set-rs-pool! runtime-state pool))
       (wp:submit-task
        pool
        (GThreadBox
@@ -512,9 +508,8 @@ Sets `waiter.cont` regardless."
                 (write-line "Forked thread!")
                 (%)))))
       (stop t)
-      (wrap-io
-       (write-line-sync% "BYE")
-       Unit)))
+      (unit-io
+       (write-line-sync% "BYE"))))
   )
 
 ;; (coalton (main))
