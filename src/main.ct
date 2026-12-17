@@ -75,8 +75,7 @@
       (_
        None)))
 
-  ;; TODO: Add a pool injection ability to the closed verison of the enhanced pool constructor,
-  ;; and remove it from here.
+  ;; TODO: Remove type erasure
   (define-struct RuntimeState
     (scheduler-pool (c:Cell Anything)))
 
@@ -132,28 +131,36 @@
     (values))
 
   (inline)
-  (declare set-completed% (GThread :a * :a -> List GThreadBox))
-  (define (set-completed% t val)
+  (declare try-completed% (GThread :a * :a -> List GThreadBox))
+  (define (try-completed% t val)
     "Complete `t` with `val`. Returns the waiters on `t`.
 
-Errors if attempts an invalid state transition."
-    (match (a:atomic-swap (.completion t) (Completed val))
-      ((Pending waiters)
-       waiters)
-      (_
-       (error "Runtime error: Cannot transition thread to Completed from non-pending state."))))
+Cannot complete a `Cancelled` or `Completed` thread, so those are no-ops."
+    (rec % ()
+      (let completion = (a:read (.completion t)))
+      (match completion
+        ((Pending waiters)
+         (if (a:compare-and-swap (.completion t) completion (Completed val))
+             waiters
+             (%)))
+        (_
+         []))))
 
   (inline)
-  (declare set-cancelled% (GThread :a -> List GThreadBox))
-  (define (set-cancelled% t)
-    "Set `t` to `Cancelled`. Returns the waiters on `t`.
+  (declare try-cancelled% (GThread :a -> List GThreadBox))
+  (define (try-cancelled% t)
+    "Set `t` to `Cancelled` if Pending. Returns the waiters on `t`.
 
-Errors if attempts an invalid state transition."
-    (match (a:atomic-swap (.completion t) Cancelled)
-      ((Pending waiters)
-       waiters)
-      (_
-       (error "Runtime error: Cannot transition thread to Completed from non-pending state."))))
+Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
+    (rec % ()
+      (let completion = (a:read (.completion t)))
+      (match completion
+        ((Pending waiters)
+         (if (a:compare-and-swap (.completion t) completion Cancelled)
+             waiters
+             (%)))
+        (_
+         []))))
 
   (inline)
   (declare stopped?% (GThread :a -> Boolean))
@@ -273,8 +280,22 @@ Sets `waiter.cont` regardless."
        (fn (fa->r _ _)
          (fa->r (thunk))))))
 
-  (implement-terminal GIO)
+  (inline)
+  (declare wrap-rs_ ((RuntimeState -> :a) -> GIO :a))
+  (define (wrap-rs_ thunk)
+    (GIO%
+     (fn (fa->r _ rs)
+       (fa->r (thunk rs)))))
 
+  (implement-terminal GIO)
+  )
+
+(defmacro wrap-rs ((sym) cl:&body body)
+  `(wrap-rs_
+    (fn (,sym)
+      ,@body)))
+
+(coalton-toplevel
   ;;;
   ;;; Runtime
   ;;; 
@@ -319,6 +340,9 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
     ;; - Takes ownership of GThread before checking Stopped, to catch race condition
     ;;   where GThread is stopped after runner has checked stopped but before it has
     ;;   taken ownership.
+    ;; - Rechecks the stopped? flag after relinquishing ownership. Because either
+    ;;   `stop` or `run-op%` can own finalization, this guarantees that one of those
+    ;;   call sites will wind up owning the transition.
     (fn (tbox)
       (let (GThreadBox t) = tbox)
       (do
@@ -338,6 +362,11 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
        (wrap-io
         (relinquish-ownership% tbox)
         Unit)
+       (result <-
+         (wrap-io
+          (if (stopped?% t)
+              Stopped
+              result)))
        (do-match result
          ((RequestSchedule cont)
           (wrap-io
@@ -345,7 +374,7 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
            Unit))
          ((Finished val)
           (wrap-io
-           (let waiters = (set-completed% t val))
+           (let waiters = (try-completed% t val))
            (foreach (w waiters)
              (schedule% rs w))
            Unit))
@@ -356,7 +385,7 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
            Unit))
          ((Stopped)
           (wrap-io
-           (let waiters = (set-cancelled% t))
+           (let waiters = (try-cancelled% t))
            (foreach (w waiters)
              (schedule% rs w))
            Unit))))))
@@ -435,12 +464,22 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
   (inline)
   (declare stop (GThread :a -> GIO Unit))
   (define (stop t)
-    (wrap-io
+    ;; CONCURRENT:
+    ;; - After stopped? is set, if a worker thread acquires t it will own the cancelled 
+    ;;   transition so, there's no race condition that it might have been scheduled onto
+    ;;   a worker.
+    (wrap-rs (rs)
      (set-stopped% t)
      (match (a:read (.running-thread t))
        ((None)
+        ;; Need to set `Cancelled` and wake waiters ourselves.
+        ;; TODO: Mask here when masking is implemented
+        (let waiters = (try-cancelled% t))
+        (foreach (w waiters)
+          (schedule% rs w))
         Unit)
        ((Some worker-iot)
+        ;; The worker will handle waking waiters.
         (let worker-raw = (c:read (.handle worker-iot)))
         (match worker-raw
           ((None)
