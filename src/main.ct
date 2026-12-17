@@ -89,10 +89,11 @@
   (define-type-alias RuntimePool
     (wp:WorkerPool GThreadBox io:IoRuntime))
 
+  ;; TODO: Remove Terminate
   (repr :transparent)
   (define-type (GIO :a)
     (GIO% (forall (:r) ((:a -> GIORes :r)           ;; Call the remaining continuation
-                        * Terminate :r       ;; Terminate continuation to return control to the runner
+                        * Terminate :r              ;; Terminate continuation to return control to the runner
                         * RuntimeState
                         -> GIORes :r))))
 
@@ -130,65 +131,11 @@
     (values))
 
   (inline)
-  (declare try-completed% (GThread :a * :a -> List GThreadBox))
-  (define (try-completed% t val)
-    "Complete `t` with `val`. Returns the waiters on `t`.
-
-Cannot complete a `Cancelled` or `Completed` thread, so those are no-ops."
-    (rec % ()
-      (let completion = (a:read (.completion t)))
-      (match completion
-        ((Pending waiters)
-         (if (a:compare-and-swap (.completion t) completion (Completed val))
-             waiters
-             (%)))
-        (_
-         []))))
-
-  (inline)
-  (declare try-cancelled% (GThread :a -> List GThreadBox))
-  (define (try-cancelled% t)
-    "Set `t` to `Cancelled` if Pending. Returns the waiters on `t`.
-
-Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
-    (rec % ()
-      (let completion = (a:read (.completion t)))
-      (match completion
-        ((Pending waiters)
-         (if (a:compare-and-swap (.completion t) completion Cancelled)
-             waiters
-             (%)))
-        (_
-         []))))
-
-  (inline)
   (declare stopped?% (GThread :a -> Boolean))
   (define (stopped?% t)
     (let flag-state = (bt:read (.flags t)))
     (and (has-pending-kill? flag-state)
          (unmasked? flag-state)))
-
-  (inline)
-  (declare wait-on% (GThreadBox * GThread :r * SuspendedCont :r -> Boolean))
-  (define (wait-on% target-box waiter cont)
-    "Attempt to wait on `target`. Returns `True` if succeeded. Returns `False` if wait
-failed because `target` has already completed or been stopped.
-
-Sets `waiter.cont` regardless."
-    (let (GThreadBox target) = target-box)
-    (write-cont% waiter cont)
-    (rec % ()
-      (let state = (a:read (.completion target)))
-      (match (waiters% state)
-        ((None)
-         False)
-        ((Some waiters)
-         (if (a:compare-and-swap (.completion target)
-                                 state
-                                 (Pending (Cons (GThreadBox waiter)
-                                                waiters)))
-             True
-             (%))))))
 
   ;;;
   ;;; Runtime Types
@@ -213,22 +160,7 @@ Sets `waiter.cont` regardless."
     GInterrupt)
   )
 
-;;;
-;;; Runtime Implementation
-;;; 
-
 (coalton-toplevel
-
-  ;; Current GThread must use type-erasure because Coalton dynamic variables can't switch
-  ;; between type parameters.
-
-  (declare *current-gthread* GThreadBox)
-  (define *current-gthread* (noinline (from-anything cl-nil)))
-
-  (inline)
-  (declare current-gthread% (Void -> GThreadBox))
-  (define (current-gthread%)
-    *current-gthread*)
   
   ;;;
   ;;; Instances
@@ -298,8 +230,16 @@ Sets `waiter.cont` regardless."
 
 (coalton-toplevel
   ;;;
-  ;;; Runtime
+  ;;; Runtime Implementation
   ;;; 
+
+  (declare *current-gthread* GThreadBox)
+  (define *current-gthread* (noinline (from-anything cl-nil)))
+
+  (inline)
+  (declare current-gthread% (Void -> GThreadBox))
+  (define (current-gthread%)
+    *current-gthread*)
 
   (inline)
   (declare take-ownership% (GThreadBox -> Void))
@@ -333,6 +273,70 @@ Sets `waiter.cont` regardless."
 WARNING: Transfers ownership of the GThread into the scheduler!"
     (write-cont% t cont)
     (schedule% rs (GThreadBox t)))
+
+  (inline)
+  (declare try-completed% (GThread :a * :a -> List GThreadBox))
+  (define (try-completed% t val)
+    "Complete `t` with `val`. Returns the waiters on `t`.
+
+Cannot complete a `Cancelled` or `Completed` thread, so those are no-ops."
+    (rec % ()
+      (let completion = (a:read (.completion t)))
+      (match completion
+        ((Pending waiters)
+         (if (a:compare-and-swap (.completion t) completion (Completed val))
+             waiters
+             (%)))
+        (_
+         []))))
+
+  (inline)
+  (declare try-cancelled% (GThread :a -> List GThreadBox))
+  (define (try-cancelled% t)
+    "Set `t` to `Cancelled` if Pending. Returns the waiters on `t`.
+
+Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
+    (rec % ()
+      (let completion = (a:read (.completion t)))
+      (match completion
+        ((Pending waiters)
+         (if (a:compare-and-swap (.completion t) completion Cancelled)
+             waiters
+             (%)))
+        (_
+         []))))
+
+  (inline)
+  (declare cancel-and-notify% (RuntimeState * GThread :a -> Void))
+  (define (cancel-and-notify% rs t)
+      "Set `t` to `Cancelled` if `Pending`, and notify any waiters.
+    
+Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
+    (let waiters = (try-cancelled% t))
+    (foreach (w waiters)
+      (schedule% rs w))) 
+
+  (inline)
+  (declare wait-on% (GThreadBox * GThread :r * SuspendedCont :r -> Boolean))
+  (define (wait-on% target-box waiter cont)
+    "Attempt to wait on `target`. Returns `True` if succeeded. Returns `False` if wait
+failed because `target` has already completed or been stopped.
+
+Sets `waiter.cont` regardless."
+    (let (GThreadBox target) = target-box)
+    (write-cont% waiter cont)
+    (rec % ()
+      (let state = (a:read (.completion target)))
+      (match (waiters% state)
+        ((None)
+         False)
+        ((Some waiters)
+         (if (a:compare-and-swap (.completion target)
+                                 state
+                                 (Pending (Cons (GThreadBox waiter)
+                                                waiters)))
+             True
+             (%))))))
 
   (inline)
   (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
@@ -386,9 +390,7 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
            Unit))
          ((Stopped)
           (wrap-io
-           (let waiters = (try-cancelled% t))
-           (foreach (w waiters)
-             (schedule% rs w))
+           (cancel-and-notify% rs t)
            Unit))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
@@ -479,17 +481,16 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
   (inline)
   (declare stop (GThread :a -> GIO Unit))
   (define (stop t)
-    ;; Record the kill before reading ownership so the runner can observe it
-    ;; when taking or relinquishing ownership.
+    ;; CONCURRENT:
+    ;; - Record the kill before reading ownership so the runner can observe it
+    ;;   when taking or relinquishing ownership.
+    ;; - If a worker owns t, then the worker will handle notifying waiters.
     (wrap-rs (rs)
      (let flag-state = (atomic-set-pending-kill (.flags t)))
      (when (unmasked? flag-state)
        (match (a:read (.running-thread t))
          ((None)
-          (let waiters = (try-cancelled% t))
-          (foreach (w waiters)
-            (schedule% rs w))
-          (values))
+          (cancel-and-notify% rs t))
          ((Some worker-iot)
           (interrupt-gthread% t worker-iot))))
      Unit))
