@@ -9,8 +9,11 @@
    #:io/term)
   (:import-from #:io/io-impl/io-runtime/runtime
    #:CLEAN
+   #:PENDING-KILL
    #:has-pending-kill?
    #:unmasked?
+   #:masked-once?
+   #:atomically-unmask!
    #:atomic-set-pending-kill
    ; DEBUG IMPORT
    #:write-line-sync%)
@@ -21,6 +24,7 @@
    (:f #:coalton/format)
    (:ty #:coalton/types)
    (:lp #:coalton/experimental/do-control-loops)
+   (:te #:io/threads-exceptions)
    (:a #:io/utilities/atomics)
    (:bt #:io/utilities/bt-compat)
    (:bt2 #:bordeaux-threads-2)
@@ -227,6 +231,12 @@
   `(wrap-rs_
     (fn (,sym)
       ,@body)))
+
+(defmacro unit-rs ((sym) cl:&body body)
+  `(wrap-rs_
+    (fn (,sym)
+      ,@body
+      Unit)))
 
 (coalton-toplevel
   ;;;
@@ -460,6 +470,10 @@ Sets `waiter.cont` regardless."
 
 (coalton-toplevel
 
+  ;;; 
+  ;;; Stopping & Masking functions
+  ;;; 
+
   (declare interrupt-gthread% (GThread :a * io:IoThread -> Void))
   (define (interrupt-gthread% t worker-iot)
     (match (c:read (.handle worker-iot))
@@ -475,6 +489,72 @@ Sets `waiter.cont` regardless."
        (values))))
 
   (inline)
+  (declare stop!% (RuntimeState * GThread :a -> Void))
+  (define (stop!% rs t)
+    (match (a:read (.running-thread t))
+      ((None)
+       (cancel-and-notify% rs t))
+      ((Some worker-iot)
+       (interrupt-gthread% t worker-iot))))
+
+  (inline)
+  (declare mask!% (RuntimeState * GThread :a -> Void))
+  (define (mask!% rs t)
+    ;; CONCURRENT:
+    ;;   - Stops thread if it was previously unmasked AND the pending stop was
+    ;;     previously set. Prevents a race condition where a stopped thread is
+    ;;     masked between checking for unmasked and throwing the exception.
+    (let old = (bt:atomic-inc-old (.flags t) 2))
+    (when  (== old PENDING-KILL)
+      (stop!% rs t)))
+
+  (inline)
+  (declare mask-current-thread!% (RuntimeState -> Void))
+  (define (mask-current-thread!% rs)
+    (let (GThreadBox t) = (current-gthread%))
+    (mask!% rs t))
+
+  (declare unmask-finally!% (RuntimeState * GThread :a * (te:UnmaskFinallyMode -> :b) -> Void))
+  (define (unmask-finally!% rs t finally-thunk)
+    ;; NOTE: See coalton-io/src/io-impl/io-runtime/runtime.lisp:unmask-finally-inner!%
+    ;; for algorithm documentation.
+    (let flags = (.flags t))
+    (let flag-state = (bt:read flags))
+    (catch
+        (progn
+          (if (and (has-pending-kill? flag-state)
+                   (masked-once? flag-state))
+              (finally-thunk te:Stopped)
+              (finally-thunk te:Running))
+          (values))
+      (_
+       (values)))
+    (let new-flag-state = (atomically-unmask! flags))
+    (when (and (masked-once? flag-state)
+               (has-pending-kill? new-flag-state))
+      (stop!% rs t))
+    (values))
+
+  (inline)
+  (declare unmask!% (RuntimeState * GThread :a -> Void))
+  (define (unmask!% rs t)
+    (let new-flag-state = (bt:decf! (.flags t) 2))
+    (when (== new-flag-state PENDING-KILL)
+      (stop!% rs t)))
+
+  (inline)
+  (declare unmask-current-thread-finally!% (RuntimeState * (te:UnmaskFinallyMode -> :b) -> Void))
+  (define (unmask-current-thread-finally!% rs finally-thunk)
+    (let (GThreadBox t) = (current-gthread%))
+    (unmask-finally!% rs t finally-thunk))
+
+  (inline)
+  (declare unmask-current-thread!% (RuntimeState -> Void))
+  (define (unmask-current-thread!% rs)
+    (let (GThreadBox t) = (current-gthread%))
+    (unmask!% rs t))
+
+  (inline)
   (declare stop (GThread :a -> GIO Unit))
   (define (stop t)
     ;; CONCURRENT:
@@ -484,12 +564,40 @@ Sets `waiter.cont` regardless."
     (wrap-rs (rs)
      (let flag-state = (atomic-set-pending-kill (.flags t)))
      (when (unmasked? flag-state)
-       (match (a:read (.running-thread t))
-         ((None)
-          (cancel-and-notify% rs t))
-         ((Some worker-iot)
-          (interrupt-gthread% t worker-iot))))
+       (stop!% rs t))
      Unit))
+
+  (inline)
+  (declare mask (GThread :a -> GIO Unit))
+  (define (mask t)
+    (wrap-rs (rs)
+      (mask!% rs t)
+      Unit))
+
+  ;; TODO: Convert `-finally` variants to UnliftIO
+
+  (declare mask-current (GIO Unit))
+  (define mask-current
+    (unit-rs (rs)
+      (mask-current-thread!% rs)))
+
+  (inline)
+  (declare unmask (GThread :a -> GIO Unit))
+  (define (unmask t)
+    (unit-rs (rs)
+      (unmask!% rs t)))
+
+  (declare unmask-current (GIO Unit))
+  (define unmask-current
+    (unit-rs (rs)
+      (unmask-current-thread!% rs)))
+
+  (inline)
+  (declare unmask-current-finally ((te:UnmaskFinallyMode -> :r Unit) -> GIO Unit))
+  (define (unmask-current-finally finally-thunk)
+    (unit-rs (rs)
+      (unmask-current-thread-finally!% rs finally-thunk)))
+  
   )
 
 (defmacro do-run-gio! (cl:&body body)
@@ -507,7 +615,12 @@ Sets `waiter.cont` regardless."
                (do
                 (write-line "Forked thread!")
                 (%)))))
+      (mask t)
       (stop t)
+      (unit-io
+       (write-line-sync% "Press enter to stop thread..."))
+      read-line
+      (unmask t)
       (unit-io
        (write-line-sync% "BYE"))))
   )
