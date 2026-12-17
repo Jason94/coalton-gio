@@ -7,8 +7,12 @@
    #:io/monad-io
    #:io/conc/mvar
    #:io/term)
-  ; DEBUG IMPORT
   (:import-from #:io/io-impl/io-runtime/runtime
+   #:CLEAN
+   #:has-pending-kill?
+   #:unmasked?
+   #:atomic-set-pending-kill
+   ; DEBUG IMPORT
    #:write-line-sync%)
   (:local-nicknames
    (:v #:coalton/vector)
@@ -59,12 +63,15 @@
     (Completed :a)
     Cancelled)
   
+  ;; The low bit records a pending kill. The remaining bits store the mask
+  ;; depth, so adding or removing one mask changes the word by two.
+
   ;; TODO: Replace with an optimized CL struct for mutable access.
   (define-struct (GThread :a)
     (cont           (c:Cell (SuspendedCont :a)))
+    (flags          bt:AtomicInteger)
     (completion     (a:Atomic (GThreadCompletionState :a)))
-    (running-thread (a:Atomic (Optional io:IoThread)))
-    (stopped?       (a:Atomic Boolean)))
+    (running-thread (a:Atomic (Optional io:IoThread))))
 
   (inline)
   (declare waiters% (GThreadCompletionState :a -> Optional (List GThreadBox)))
@@ -107,9 +114,9 @@
   (define (new-gthread cont)
     "Create a new GThread. Assumes not running on any worker thread."
     (GThread (c:new cont)
+             (bt:new-at CLEAN)
              (a:new (Pending []))
-             (a:new None)
-             (a:new False)))
+             (a:new None)))
 
   (inline)
   (declare read-cont% (GThread :a -> SuspendedCont :a))
@@ -120,14 +127,6 @@
   (declare write-cont% (GThread :a * SuspendedCont :a -> Void))
   (define (write-cont% t cont)
     (let _ = (c:write! (.cont t) cont))
-    (values))
-
-  (inline)
-  (declare set-stopped% (GThread :a -> Void))
-  (define (set-stopped% t)
-    (a:compare-and-swap (.stopped? t)
-                        False
-                        True)
     (values))
 
   (inline)
@@ -165,7 +164,9 @@ Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
   (inline)
   (declare stopped?% (GThread :a -> Boolean))
   (define (stopped?% t)
-    (a:read (.stopped? t)))
+    (let flag-state = (bt:read (.flags t)))
+    (and (has-pending-kill? flag-state)
+         (unmasked? flag-state)))
 
   (inline)
   (declare wait-on% (GThreadBox * GThread :r * SuspendedCont :r -> Boolean))
@@ -461,37 +462,37 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
 
 (coalton-toplevel
 
+  (declare interrupt-gthread% (GThread :a * io:IoThread -> Void))
+  (define (interrupt-gthread% t worker-iot)
+    (match (c:read (.handle worker-iot))
+      ((None)
+       (error "Worker IoThread should always have a native lisp thread"))
+      ((Some worker-raw)
+       (lisp (-> :a) (worker-raw t)
+         (bt2:interrupt-thread
+          worker-raw
+          (cl:lambda ()
+            (cl:when (should-stop? t)
+              (cl:error GInterrupt)))))
+       (values))))
+
   (inline)
   (declare stop (GThread :a -> GIO Unit))
   (define (stop t)
-    ;; CONCURRENT:
-    ;; - After stopped? is set, if a worker thread acquires t it will own the cancelled 
-    ;;   transition so, there's no race condition that it might have been scheduled onto
-    ;;   a worker.
+    ;; Record the kill before reading ownership so the runner can observe it
+    ;; when taking or relinquishing ownership.
     (wrap-rs (rs)
-     (set-stopped% t)
-     (match (a:read (.running-thread t))
-       ((None)
-        ;; Need to set `Cancelled` and wake waiters ourselves.
-        ;; TODO: Mask here when masking is implemented
-        (let waiters = (try-cancelled% t))
-        (foreach (w waiters)
-          (schedule% rs w))
-        Unit)
-       ((Some worker-iot)
-        ;; The worker will handle waking waiters.
-        (let worker-raw = (c:read (.handle worker-iot)))
-        (match worker-raw
-          ((None)
-           (error "Worker IoThread should always have a native lisp thread"))
-          ((Some worker-raw)
-           (lisp (-> :a) (worker-raw t)
-             (bt2:interrupt-thread
-              worker-raw
-              (cl:lambda ()
-                (cl:when (should-stop? t)
-                  (cl:error GInterrupt)))))
-           Unit))))))
+     (let flag-state = (atomic-set-pending-kill (.flags t)))
+     (when (unmasked? flag-state)
+       (match (a:read (.running-thread t))
+         ((None)
+          (let waiters = (try-cancelled% t))
+          (foreach (w waiters)
+            (schedule% rs w))
+          (values))
+         ((Some worker-iot)
+          (interrupt-gthread% t worker-iot))))
+     Unit))
   )
 
 (defmacro do-run-gio! (cl:&body body)
@@ -505,16 +506,11 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
     (do-run-gio!
       (write-line "HI")
       (t <- (fork 
-             (do
-              (write-line "Forked thread!")
-              (pure 100))))
-      (res <- (join-thread t))
-      (write-line
-       (match res
-         ((Some res)
-          (f:format f:Str "~a" (+ res 1)))
-         ((None)
-          "Thread stopped :(")))
+             (rec % ()
+               (do
+                (write-line "Forked thread!")
+                (%)))))
+      (stop t)
       (wrap-io
        (write-line-sync% "BYE")
        Unit)))
