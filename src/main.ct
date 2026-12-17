@@ -50,6 +50,7 @@
   (define-type-alias (Terminate :r)
     (ExecutionResult :r -> GIORes :r))
 
+  (repr :transparent)
   (define-type GThreadBox
     (declare GThreadBox (GThread :a -> GThreadBox)))
 
@@ -131,10 +132,28 @@
     (values))
 
   (inline)
-  (declare set-result% (GThread :a * :a -> Void))
-  (define (set-result% t val)
-    (a:atomic-write (.completion t) (Completed val))
-    (values))
+  (declare set-completed% (GThread :a * :a -> List GThreadBox))
+  (define (set-completed% t val)
+    "Complete `t` with `val`. Returns the waiters on `t`.
+
+Errors if attempts an invalid state transition."
+    (match (a:atomic-swap (.completion t) (Completed val))
+      ((Pending waiters)
+       waiters)
+      (_
+       (error "Runtime error: Cannot transition thread to Completed from non-pending state."))))
+
+  (inline)
+  (declare set-cancelled% (GThread :a -> List GThreadBox))
+  (define (set-cancelled% t)
+    "Set `t` to `Cancelled`. Returns the waiters on `t`.
+
+Errors if attempts an invalid state transition."
+    (match (a:atomic-swap (.completion t) Cancelled)
+      ((Pending waiters)
+       waiters)
+      (_
+       (error "Runtime error: Cannot transition thread to Completed from non-pending state."))))
 
   (inline)
   (declare stopped?% (GThread :a -> Boolean))
@@ -325,21 +344,22 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
            (schedule-cont% rs t cont)
            Unit))
          ((Finished val)
-          (match (a:read (.completion t))
-            ((Pending waiters)
-             (wrap-io
-              (set-result% t val)
-              (foreach (w waiters)
-                       (schedule% rs w))
-              Unit))
-            (_
-             (error "Runtime error: Finished a not-pending GThread"))))
+          (wrap-io
+           (let waiters = (set-completed% t val))
+           (foreach (w waiters)
+             (schedule% rs w))
+           Unit))
          ((JoinResult target-box cont)
           (wrap-io
-           (wait-on% target-box t cont)
+           (when (not (wait-on% target-box t cont))
+             (schedule-cont% rs t cont))
            Unit))
          ((Stopped)
-          (pure Unit))))))
+          (wrap-io
+           (let waiters = (set-cancelled% t))
+           (foreach (w waiters)
+             (schedule% rs w))
+           Unit))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -405,6 +425,8 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
        
   )
 
+;; TODO: Verify this on development mode...
+;; NOTE: This is a hack that relies on GThreadBox being (repr :transparent)
 (cl:defun should-stop? (t)
   (cl:eq t *current-gthread*))
 
