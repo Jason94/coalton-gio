@@ -167,6 +167,9 @@
   (declare rs-pool (RuntimeState -> RuntimePool))
   (define (rs-pool rs)
     (from-anything (c:read (.scheduler-pool rs))))
+
+  (define-exception GInterrupt
+    GInterrupt)
   )
 
 ;;;
@@ -268,12 +271,11 @@
     (values))
 
   (inline)
-  (declare schedule-cont% (RuntimeState * SuspendedCont :r -> Void))
-  (define (schedule-cont% rs cont)
-    "Schedule `cont` packaged in the current GThread.
+  (declare schedule-cont% (RuntimeState * GThread * SuspendedCont :r -> Void))
+  (define (schedule-cont% rs t cont)
+    "Schedule `cont` packaged in the GThread.
 
-WARNING: Transfers ownership of the current GThread into the scheduler!"
-    (let t = (current-gthread%))
+WARNING: Transfers ownership of the GThread into the scheduler!"
     (write-cont% t cont)
     (schedule% rs t))
 
@@ -284,34 +286,34 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
     ;; - Takes ownership of GThread before checking Stopped, to catch race condition
     ;;   where GThread is stopped after runner has checked stopped but before it has
     ;;   taken ownership.
-    ;; TODO: Optimize this by creating an enclosed return option for the scheduler
-    ;; pool, to persist state in a worker thread.
     (fn (t)
-      (wrap-io
-       (dynamic-bind ((*current-gthread* t))
-         (catch (run-unsafe!
-                 (the (io:IO Unit)
-                      (do
-                       (wrap-io (take-ownership% t) Unit)
-                       (if (stopped?% t)
-                           (pure Unit)
-                           (do
-                            (let cont = (read-cont% t))
-                            (result <- (cont))
-                            (wrap-io
-                             (relinquish-ownership% t)
-                             Unit)
-                            (cond
-                              ((is-suspended? result)
-                               (pure Unit))
-                              ((is-finished? result)
-                               (pure Unit))
-                              (True
-                               (wrap-io
-                                (schedule-cont% rs (ex-res->cont! result))
-                                Unit))))))))
-         ((InterruptCurrentThread _)
-          Unit))))))
+      (do
+       (wrap-io (take-ownership% t) Unit)
+
+       (result <-
+        (wrap-io
+         (catch (dynamic-bind ((*current-gthread* t))
+                  (if (stopped?% t)
+                      Finished
+                      ;; NOTE: Because GIO does not implement Exceptions yet, it is
+                      ;; assumed that calling the continuation will never raise.
+                      (run-unsafe! (the (io:IO ExecutionResult)
+                                        ((read-cont% t))))))
+           ((GInterrupt)
+            Finished))))
+
+       (wrap-io
+        (relinquish-ownership% t)
+        Unit)
+       (cond
+         ((is-suspended? result)
+          (pure Unit))
+         ((is-finished? result)
+          (pure Unit))
+         (True
+          (wrap-io
+           (schedule-cont% rs t (ex-res->cont! result))
+           Unit))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -358,6 +360,12 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
                  ƒ.(run% op ƒ_.(term Finished) term s)))
        (schedule% s t)
        (cont t))))
+  )
+
+(cl:defun should-stop? (t)
+  (cl:eq t *current-gthread*))
+
+(coalton-toplevel
 
   (inline)
   (declare stop (GThread -> GIO Unit))
@@ -373,11 +381,13 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
           ((None)
            (error "Worker IoThread should always have a native lisp thread"))
           ((Some worker-raw)
-           (lisp (-> :a) (worker-raw)
-             (bt2:error-in-thread worker-raw
-                                  (InterruptCurrentThread "")))
+           (lisp (-> :a) (worker-raw t)
+             (bt2:interrupt-thread
+              worker-raw
+              (cl:lambda ()
+                (cl:when (should-stop? t)
+                  (cl:error GInterrupt)))))
            Unit))))))
-
   )
 
 (defmacro do-run-gio! (cl:&body body)
@@ -399,6 +409,7 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
               (lisp (-> :a) ()
                 (cl:sleep 0.0005)))
              (pure True))))
+        (stop t)
         (wrap-io
          (lisp (-> :a) ()
            (cl:sleep 0.001))
@@ -410,6 +421,5 @@ WARNING: Transfers ownership of the current GThread into the scheduler!"
        (write-line-sync% "BYE")
        Unit)))
   )
-
 
 ;; (coalton (main))
