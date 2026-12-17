@@ -4,7 +4,6 @@
    #:coalton-prelude
    #:coalton/experimental/do-control-core
    #:io/utils
-   #:io/threads-exceptions
    #:io/monad-io
    #:io/conc/mvar
    #:io/term)
@@ -34,61 +33,46 @@
 ;;; Core Types
 ;;;
 
-(cl:defvar +suspended+ (cl:gensym "execution-result--suspended"))
-(cl:defvar +finished+  (cl:gensym "execution-result--finished"))
-
 (coalton-toplevel
 
-  (repr :native cl:t)
-  (define-type ExecutionResult)
-
-  (declare Suspended ExecutionResult)
-  (define Suspended
-    (lisp (-> ExecutionResult) ()
-      +suspended+))
-
-  (inline)
-  (declare RequestSchedule (SuspendedCont :r -> ExecutionResult))
-  (define (RequestSchedule cont)
-    (lisp (-> ExecutionResult) (cont)
-      cont))
-
-  (declare Finished ExecutionResult)
-  (define Finished
-    (lisp (-> ExecutionResult) ()
-      +finished+))
-
-  (inline)
-  (declare is-suspended? (ExecutionResult -> Boolean))
-  (define (is-suspended? a)
-    (lisp (-> Boolean) (a)
-      (cl:eq a +suspended+)))
-
-  (inline)
-  (declare is-finished? (ExecutionResult -> Boolean))
-  (define (is-finished? a)
-    (lisp (-> Boolean) (a)
-      (cl:eq a +finished+)))
-
-  (inline)
-  (declare ex-res->cont! (ExecutionResult -> SuspendedCont :r))
-  (define (ex-res->cont! a)
-    "WARNING: Must check for a finished? or suspended? result first!"
-    (lisp (-> SuspendedCont :r) (a)
-      a))
+  (define-type (ExecutionResult :r)
+    (RequestSchedule (SuspendedCont :r))
+    (Finished :r)
+    (JoinResult GThreadBox (SuspendedCont :r))
+    Stopped)
 
   (define-type-alias (SuspendedCont :r) 
-    (Void -> :r))
+    (Void -> io:IO (ExecutionResult :r)))
+
+  (define-type-alias (GIORes :r)
+    (io:IO (ExecutionResult :r)))
 
   (define-type-alias (Terminate :r)
-    (ExecutionResult -> :r))
+    (ExecutionResult :r -> GIORes :r))
+
+  (define-type GThreadBox
+    (declare GThreadBox (GThread :a -> GThreadBox)))
+
+  (define-type (GThreadCompletionState :a)
+    (Pending (List GThreadBox))
+    (Completed :a)
+    Cancelled)
   
-  ;; TODO: Replace with an optimized CL struct. Also, should be possible to make cont
-  ;; concrete.
-  (define-struct GThread
-    (cont           (c:Cell Anything))
+  ;; TODO: Replace with an optimized CL struct for mutable access.
+  (define-struct (GThread :a)
+    (cont           (c:Cell (SuspendedCont :a)))
+    (completion     (a:Atomic (GThreadCompletionState :a)))
     (running-thread (a:Atomic (Optional io:IoThread)))
     (stopped?       (a:Atomic Boolean)))
+
+  (inline)
+  (declare waiters% (GThreadCompletionState :a -> Optional (List GThreadBox)))
+  (define (waiters% s)
+    (match s
+      ((Pending lst)
+       (Some lst))
+      (_
+       None)))
 
   ;; TODO: Add a pool injection ability to the closed verison of the enhanced pool constructor,
   ;; and remove it from here.
@@ -96,17 +80,18 @@
     (scheduler-pool (c:Cell Anything)))
 
   (define-type-alias RuntimePool
-    (wp:WorkerPool GThread io:IoRuntime))
+    (wp:WorkerPool GThreadBox io:IoRuntime))
 
   (repr :transparent)
   (define-type (GIO :a)
-    (GIO% (forall (:r) ((:a -> :r)           ;; Call the remaining continuation
+    (GIO% (forall (:r) ((:a -> GIORes :r)           ;; Call the remaining continuation
                         * Terminate :r       ;; Terminate continuation to return control to the runner
                         * RuntimeState
-                        -> :r))))
+                        -> GIORes :r))))
 
   (inline)
-  (declare run% (forall (:a :r) GIO :a * (:a -> :r) * Terminate :r * RuntimeState -> :r))
+  (declare run% (forall (:a :r) GIO :a * (:a -> GIORes :r) * Terminate :r * RuntimeState
+                 -> GIORes :r))
   (define (run% (GIO% thunk) cont term rs)
     (thunk cont term rs))
   )
@@ -118,26 +103,27 @@
 (coalton-toplevel
     
   (inline)
-  (declare new-gthread (SuspendedCont :r -> GThread))
+  (declare new-gthread (SuspendedCont :a -> GThread :a))
   (define (new-gthread cont)
     "Create a new GThread. Assumes not running on any worker thread."
-    (GThread (to-anythingC (c:new cont))
+    (GThread (c:new cont)
+             (a:new (Pending []))
              (a:new None)
              (a:new False)))
 
   (inline)
-  (declare read-cont% (GThread -> SuspendedCont :r))
+  (declare read-cont% (GThread :a -> SuspendedCont :a))
   (define (read-cont% t)
-    (c:read (from-anythingC (.cont t))))
+    (c:read (.cont t)))
 
   (inline)
-  (declare write-cont% (GThread * SuspendedCont :r -> Void))
+  (declare write-cont% (GThread :a * SuspendedCont :a -> Void))
   (define (write-cont% t cont)
-    (c:write! (.cont t) (to-anything cont))
+    (let _ = (c:write! (.cont t) cont))
     (values))
 
   (inline)
-  (declare set-stopped% (GThread -> Void))
+  (declare set-stopped% (GThread :a -> Void))
   (define (set-stopped% t)
     (a:compare-and-swap (.stopped? t)
                         False
@@ -145,9 +131,37 @@
     (values))
 
   (inline)
-  (declare stopped?% (GThread -> Boolean))
+  (declare set-result% (GThread :a * :a -> Void))
+  (define (set-result% t val)
+    (a:atomic-write (.completion t) (Completed val))
+    (values))
+
+  (inline)
+  (declare stopped?% (GThread :a -> Boolean))
   (define (stopped?% t)
     (a:read (.stopped? t)))
+
+  (inline)
+  (declare wait-on% (GThreadBox * GThread :r * SuspendedCont :r -> Boolean))
+  (define (wait-on% target-box waiter cont)
+    "Attempt to wait on `target`. Returns `True` if succeeded. Returns `False` if wait
+failed because `target` has already completed or been stopped.
+
+Sets `waiter.cont` regardless."
+    (let (GThreadBox target) = target-box)
+    (write-cont% waiter cont)
+    (rec % ()
+      (let state = (a:read (.completion target)))
+      (match (waiters% state)
+        ((None)
+         False)
+        ((Some waiters)
+         (if (a:compare-and-swap (.completion target)
+                                 state
+                                 (Pending (Cons (GThreadBox waiter)
+                                                waiters)))
+             True
+             (%))))))
 
   ;;;
   ;;; Runtime Types
@@ -181,11 +195,11 @@
   ;; Current GThread must use type-erasure because Coalton dynamic variables can't switch
   ;; between type parameters.
 
-  (declare *current-gthread* GThread)
+  (declare *current-gthread* GThreadBox)
   (define *current-gthread* (noinline (from-anything cl-nil)))
 
   (inline)
-  (declare current-gthread% (Void -> GThread))
+  (declare current-gthread% (Void -> GThreadBox))
   (define (current-gthread%)
     *current-gthread*)
   
@@ -247,8 +261,8 @@
   ;;; 
 
   (inline)
-  (declare take-ownership% (GThread -> Void))
-  (define (take-ownership% gtd)
+  (declare take-ownership% (GThreadBox -> Void))
+  (define (take-ownership% (GThreadBox gtd))
     (let t = (t:current-thread! (the (ty:Proxy io:IoRuntime) ty:Proxy)))
     ;; TODO: Raise if this fails, because the runtime should never attempt to claim an
     ;; owned GThread
@@ -256,13 +270,13 @@
     (values))
 
   (inline)
-  (declare relinquish-ownership% (GThread -> Void))
-  (define (relinquish-ownership% gtd)
+  (declare relinquish-ownership% (GThreadBox -> Void))
+  (define (relinquish-ownership% (GThreadBox gtd))
     (a:atomic-write (.running-thread gtd) None)
     (values))
 
   (inline)
-  (declare schedule% (RuntimeState * GThread -> Void))
+  (declare schedule% (RuntimeState * GThreadBox -> Void))
   (define (schedule% rs t)
     (run-unsafe!
      (the (io:IO Unit)
@@ -271,49 +285,61 @@
     (values))
 
   (inline)
-  (declare schedule-cont% (RuntimeState * GThread * SuspendedCont :r -> Void))
+  (declare schedule-cont% (RuntimeState * GThread :r * SuspendedCont :r -> Void))
   (define (schedule-cont% rs t cont)
     "Schedule `cont` packaged in the GThread.
 
 WARNING: Transfers ownership of the GThread into the scheduler!"
     (write-cont% t cont)
-    (schedule% rs t))
+    (schedule% rs (GThreadBox t)))
 
   (inline)
-  (declare run-op% (RuntimeState -> (GThread -> io:IO Unit)))
+  (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
   (define (run-op% rs)
     ;; CONCURRENT:
     ;; - Takes ownership of GThread before checking Stopped, to catch race condition
     ;;   where GThread is stopped after runner has checked stopped but before it has
     ;;   taken ownership.
-    (fn (t)
+    (fn (tbox)
+      (let (GThreadBox t) = tbox)
       (do
-       (wrap-io (take-ownership% t) Unit)
+       (wrap-io (take-ownership% tbox) Unit)
 
        (result <-
         (wrap-io
-         (catch (dynamic-bind ((*current-gthread* t))
+         (catch (dynamic-bind ((*current-gthread* tbox))
                   (if (stopped?% t)
-                      Finished
+                      Stopped
                       ;; NOTE: Because GIO does not implement Exceptions yet, it is
                       ;; assumed that calling the continuation will never raise.
-                      (run-unsafe! (the (io:IO ExecutionResult)
-                                        ((read-cont% t))))))
+                      (run-unsafe! ((read-cont% t)))))
            ((GInterrupt)
-            Finished))))
+            Stopped))))
 
        (wrap-io
-        (relinquish-ownership% t)
+        (relinquish-ownership% tbox)
         Unit)
-       (cond
-         ((is-suspended? result)
-          (pure Unit))
-         ((is-finished? result)
-          (pure Unit))
-         (True
+       (do-match result
+         ((RequestSchedule cont)
           (wrap-io
-           (schedule-cont% rs t (ex-res->cont! result))
-           Unit))))))
+           (schedule-cont% rs t cont)
+           Unit))
+         ((Finished val)
+          (match (a:read (.completion t))
+            ((Pending waiters)
+             (wrap-io
+              (set-result% t val)
+              (foreach (w waiters)
+                       (schedule% rs w))
+              Unit))
+            (_
+             (error "Runtime error: Finished a not-pending GThread"))))
+         ((JoinResult target-box cont)
+          (wrap-io
+           (wait-on% target-box t cont)
+           Unit))
+         ((Stopped)
+          (pure Unit))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -327,15 +353,16 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
       (wrap-io (set-rs-pool! runtime-state pool) Unit)
       (wp:submit-task
        pool
-       (new-gthread
-        (fn ()
-          (run% op
-                ƒx.(do
-                    (the (io:IO Unit)
-                         (put-mvar result x))
-                    (pure Finished))
-                ƒx.(pure x)
-                runtime-state))))
+       (GThreadBox
+        (new-gthread
+         (fn ()
+           (run% op
+                 ƒx.(do
+                     (the (io:IO Unit)
+                          (put-mvar result x))
+                     (pure (Finished x)))
+                 ƒx.(pure x)
+                 runtime-state)))))
       (result <- (take-mvar result))
       (wp:request-shutdown pool)
       (t:await pool)
@@ -352,14 +379,30 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
        (term (RequestSchedule ƒ.(cont Unit))))))
 
   (inline)
-  (declare fork (GIO :a -> GIO GThread))
+  (declare fork (GIO :a -> GIO (GThread :a)))
   (define (fork op)
     (GIO%
-     (fn (cont term s)
+     (fn (cont _ s)
        (let t = (new-gthread
-                 ƒ.(run% op ƒ_.(term Finished) term s)))
-       (schedule% s t)
+                 ƒ.(run% op ƒx.(pure (Finished x)) pure s)))
+       (schedule% s (GThreadBox t))
        (cont t))))
+
+  (inline)
+  (declare join-thread (GThread :a -> GIO (Optional :a)))
+  (define (join-thread t)
+    (GIO%
+     (fn (cont term _)
+       (term (JoinResult (GThreadBox t)
+                         (fn ()
+                           (match (a:read (.completion t))
+                             ((Pending _)
+                              (error "Runtime error: resumed before waiting GThread completed"))
+                             ((Cancelled)
+                              (cont None))
+                             ((Completed a)
+                              (cont (Some a))))))))))
+       
   )
 
 (cl:defun should-stop? (t)
@@ -368,7 +411,7 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
 (coalton-toplevel
 
   (inline)
-  (declare stop (GThread -> GIO Unit))
+  (declare stop (GThread :a -> GIO Unit))
   (define (stop t)
     (wrap-io
      (set-stopped% t)
@@ -400,23 +443,17 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
   (define (main)
     (do-run-gio!
       (write-line "HI")
-      (lp:do-loop-times (i 4)
-        (t <-
-          (fork
-           (lp:do-loop-while
-             (write-line (f:format f:Str "FORKED: ~a~%" i))
-             (wrap-io
-              (lisp (-> :a) ()
-                (cl:sleep 0.0005)))
-             (pure True))))
-        (stop t)
-        (wrap-io
-         (lisp (-> :a) ()
-           (cl:sleep 0.001))
-         Unit)
-        (stop t)
-        (pure Unit))
-      yield
+      (t <- (fork 
+             (do
+              (write-line "Forked thread!")
+              (pure 100))))
+      (res <- (join-thread t))
+      (write-line
+       (match res
+         ((Some res)
+          (f:format f:Str "~a" (+ res 1)))
+         ((None)
+          "Thread stopped :(")))
       (wrap-io
        (write-line-sync% "BYE")
        Unit)))
