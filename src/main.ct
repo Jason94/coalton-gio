@@ -474,93 +474,6 @@ Sets `waiter.cont` regardless."
     (write-cont% waiter cont)
     (append-waiter% target-box (GThreadBox waiter)))
 
-  (inline)
-  (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
-  (define (run-op% rs)
-    ;; CONCURRENT:
-    ;; - Takes ownership of GThread before checking Stopped, to catch race condition
-    ;;   where GThread is stopped after runner has checked stopped but before it has
-    ;;   taken ownership.
-    ;; - Rechecks the stopped? flag after relinquishing ownership. Because either
-    ;;   `stop` or `run-op%` can own finalization, this guarantees that one of those
-    ;;   call sites will wind up owning the transition.
-    ;; - Another thread could stop between (A) and (B), so set-parked% gracefully
-    ;;   handles a `Cancelled` thread state by doing nothing. Because the thread would
-    ;;   then be cancelled, any future unpark attempts will fail.
-    (fn (tbox)
-      (let (GThreadBox t) = tbox)
-      (do
-       (unit-io
-        (take-ownership% tbox))
-
-       (result <-
-        (wrap-io
-         (catch (dynamic-bind ((*current-gthread* tbox))
-                  (if (stopped?% t)
-                      Stopped
-                      ;; NOTE: Because GIO does not implement Exceptions yet, it is
-                      ;; assumed that calling the continuation will never raise.
-                      (run-unsafe! ((read-cont% t)))))
-           ((GInterrupt)
-            Stopped))))
-
-       (unit-io
-        (relinquish-ownership% tbox)) 
-       (result <-
-         (wrap-io
-          (if (stopped?% t) ;; (A)
-              Stopped
-              result)))
-       (do-match result
-         ((RequestSchedule cont)
-          (unit-io
-           (schedule-cont% rs t cont)))
-         ((Finished val)
-          (unit-io
-           (let waiters = (try-completed% t val))
-           (foreach (w waiters)
-             (schedule% rs w))))
-         ((JoinResult target-box cont)
-          (unit-io
-           (when (not (wait-on% target-box t cont))
-             (schedule-cont% rs t cont))))
-         ((Stopped)
-          (unit-io
-           (cancel-and-notify% rs t)))
-         ((ParkRequest g cont)
-          (unit-io
-           (write-cont% t cont)
-           (let parked? = (set-parked% t g)) ;; (B)
-           (unless parked?
-             (schedule% rs tbox))))))))
-
-  ;; TODO: Handle shutting down the pool, more gracefully
-  (inline)
-  (declare run-gio! (forall (:a) (GIO :a -> :a)))
-  (define (run-gio! op)
-    (io:do-run-io!
-      (result <- new-empty-mvar)
-      (runtime-state <- (wrap-io (new-runtime-state%)))
-      (pool <- (wp:new-worker-pool (run-op% runtime-state)
-                                   :n-threads 4))
-      (unit-io (set-rs-pool! runtime-state pool))
-      (wp:submit-task
-       pool
-       (GThreadBox
-        (new-gthread
-         (fn ()
-           (run% op
-                 ƒx.(do
-                     (the (io:IO Unit)
-                          (put-mvar result x))
-                     (pure (Finished x)))
-                 ƒx.(pure x)
-                 runtime-state)))))
-      (result <- (take-mvar result))
-      (wp:request-shutdown pool)
-      (t:await pool)
-      (pure result)))
-
   ;;;
   ;;; Runtime Operations
   ;;; 
@@ -826,6 +739,99 @@ Concurrent:
        result)
       (_
        False)))
+  )
+
+;;;
+;;; Entry & Runtime Threads
+;;; 
+
+(coalton-toplevel
+  (inline)
+  (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
+  (define (run-op% rs)
+    ;; CONCURRENT:
+    ;; - Takes ownership of GThread before checking Stopped, to catch race condition
+    ;;   where GThread is stopped after runner has checked stopped but before it has
+    ;;   taken ownership.
+    ;; - Rechecks the stopped? flag after relinquishing ownership. Because either
+    ;;   `stop` or `run-op%` can own finalization, this guarantees that one of those
+    ;;   call sites will wind up owning the transition.
+    ;; - Another thread could stop between (A) and (B), so set-parked% gracefully
+    ;;   handles a `Cancelled` thread state by doing nothing. Because the thread would
+    ;;   then be cancelled, any future unpark attempts will fail.
+    (fn (tbox)
+      (let (GThreadBox t) = tbox)
+      (do
+       (unit-io
+        (take-ownership% tbox))
+
+       (result <-
+        (wrap-io
+         (catch (dynamic-bind ((*current-gthread* tbox))
+                  (if (stopped?% t)
+                      Stopped
+                      ;; NOTE: Because GIO does not implement Exceptions yet, it is
+                      ;; assumed that calling the continuation will never raise.
+                      (run-unsafe! ((read-cont% t)))))
+           ((GInterrupt)
+            Stopped))))
+
+       (unit-io
+        (relinquish-ownership% tbox)) 
+       (result <-
+         (wrap-io
+          (if (stopped?% t) ;; (A)
+              Stopped
+              result)))
+       (do-match result
+         ((RequestSchedule cont)
+          (unit-io
+           (schedule-cont% rs t cont)))
+         ((Finished val)
+          (unit-io
+           (let waiters = (try-completed% t val))
+           (foreach (w waiters)
+             (schedule% rs w))))
+         ((JoinResult target-box cont)
+          (unit-io
+           (when (not (wait-on% target-box t cont))
+             (schedule-cont% rs t cont))))
+         ((Stopped)
+          (unit-io
+           (cancel-and-notify% rs t)))
+         ((ParkRequest g cont)
+          (unit-io
+           (write-cont% t cont)
+           (let parked? = (set-parked% t g)) ;; (B)
+           (unless parked?
+             (schedule% rs tbox))))))))
+
+  ;; TODO: Handle shutting down the pool, more gracefully
+  (inline)
+  (declare run-gio! (forall (:a) (GIO :a -> :a)))
+  (define (run-gio! op)
+    (io:do-run-io!
+      (result <- new-empty-mvar)
+      (runtime-state <- (wrap-io (new-runtime-state%)))
+      (pool <- (wp:new-worker-pool (run-op% runtime-state)
+                                   :n-threads 4))
+      (unit-io (set-rs-pool! runtime-state pool))
+      (wp:submit-task
+       pool
+       (GThreadBox
+        (new-gthread
+         (fn ()
+           (run% op
+                 ƒx.(do
+                     (the (io:IO Unit)
+                          (put-mvar result x))
+                     (pure (Finished x)))
+                 ƒx.(pure x)
+                 runtime-state)))))
+      (result <- (take-mvar result))
+      (wp:request-shutdown pool)
+      (t:await pool)
+      (pure result)))
   )
 
 (defmacro do-run-gio! (cl:&body body)
