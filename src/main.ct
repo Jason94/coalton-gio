@@ -7,6 +7,9 @@
    #:io/monad-io
    #:io/conc/mvar
    #:io/term)
+  (:import-from #:io/classes/thread
+   #:Generation
+   #:increment-gen)
   (:import-from #:io/io-impl/io-runtime/runtime
    #:CLEAN
    #:PENDING-KILL
@@ -47,7 +50,8 @@
     (RequestSchedule (SuspendedCont :r))
     (Finished :r)
     (JoinResult GThreadBox (SuspendedCont :r))
-    Stopped)
+    Stopped
+    (ParkRequest t:Generation (SuspendedCont :r)))
 
   (define-type-alias (SuspendedCont :r) 
     (Void -> io:IO (ExecutionResult :r)))
@@ -64,6 +68,8 @@
 
   (define-type (GThreadCompletionState :a)
     (Pending (List GThreadBox))
+    (AboutToPark (List GThreadBox))
+    (Parked Generation (List GThreadBox))
     (Completed :a)
     Cancelled)
   
@@ -73,18 +79,40 @@
   ;; TODO: Replace with an optimized CL struct for mutable access.
   (define-struct (GThread :a)
     (cont           (c:Cell (SuspendedCont :a)))
+    ;; Masking/Unmasking
     (flags          bt:AtomicInteger)
+    ;; Scheduling
     (completion     (a:Atomic (GThreadCompletionState :a)))
-    (running-thread (a:Atomic (Optional io:IoThread))))
+    (running-thread (a:Atomic (Optional io:IoThread)))
+    ;; Parking
+    (generation     (c:Cell Generation)))
 
   (inline)
-  (declare waiters% (GThreadCompletionState :a -> Optional (List GThreadBox)))
-  (define (waiters% s)
-    (match s
-      ((Pending lst)
-       (Some lst))
-      (_
-       None)))
+  (declare append-waiter% (GThreadBox * GThreadBox -> Boolean))
+  (define (append-waiter% target waiter)
+    "Attempt to append `waiter` to `target`s waiters list. Returns False if `target`
+transitions into a state that cannot accept waiters."
+    (let (GThreadBox target-t) = target)
+    (let state = (a:read (.completion target-t)))
+    (let new-state? =
+      (match state
+        ((Pending waiters)
+         (Some (Pending (Cons waiter waiters))))
+        ((AboutToPark waiters)
+         (Some (AboutToPark (Cons waiter waiters))))
+        ((Parked g waiters)
+         (Some (Parked g (Cons waiter waiters))))
+        ((Completed _)
+         None)
+        ((Cancelled)
+         None)))
+    (match new-state?
+      ((None)
+       False)
+      ((Some new-state)
+       (if (a:compare-and-swap (.completion target-t) state new-state)
+           True
+           (append-waiter% target waiter)))))
 
   ;; TODO: Remove type erasure
   (define-struct RuntimeState
@@ -121,7 +149,8 @@
     (GThread (c:new cont)
              (bt:new-at CLEAN)
              (a:new (Pending []))
-             (a:new None)))
+             (a:new None)
+             (c:new (Generation 0))))
 
   (inline)
   (declare read-cont% (GThread :a -> SuspendedCont :a))
@@ -289,7 +318,8 @@ WARNING: Transfers ownership of the GThread into the scheduler!"
   (define (try-completed% t val)
     "Complete `t` with `val`. Returns the waiters on `t`.
 
-Cannot complete a `Cancelled` or `Completed` thread, so those are no-ops."
+Cannot complete a `Cancelled`, `AboutToPark`, `Parked`, or `Completed` thread,
+so those are no-ops."
     (rec % ()
       (let completion = (a:read (.completion t)))
       (match completion
@@ -297,13 +327,20 @@ Cannot complete a `Cancelled` or `Completed` thread, so those are no-ops."
          (if (a:compare-and-swap (.completion t) completion (Completed val))
              waiters
              (%)))
-        (_
+        ((AboutToPark _)
+         [])
+        ((Parked _ _)
+         [])
+        ((Cancelled)
+         [])
+        ((Completed _)
          []))))
 
   (inline)
   (declare try-cancelled% (GThread :a -> List GThreadBox))
   (define (try-cancelled% t)
-    "Set `t` to `Cancelled` if Pending. Returns the waiters on `t`.
+    "Set `t` to `Cancelled` if `Pending`, `AboutToPark`, or `Parked`. Returns the waiters
+on `t`.
 
 Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
     (rec % ()
@@ -313,13 +350,81 @@ Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
          (if (a:compare-and-swap (.completion t) completion Cancelled)
              waiters
              (%)))
-        (_
+        ((AboutToPark waiters)
+         (if (a:compare-and-swap (.completion t) completion Cancelled)
+             waiters
+             (%)))
+        ((Parked _ waiters)
+         (if (a:compare-and-swap (.completion t) completion Cancelled)
+             waiters
+             (%)))
+        ((Cancelled)
+         [])
+        ((Completed _)
          []))))
+
+  (inline)
+  (declare set-about-to-park% (GThread :a -> Void))
+  (define (set-about-to-park% t)
+    "Set `t` to `AboutToPark` from `Pending`.
+
+Errors if an invalid state transition is detected."
+    (let completion = (a:read (.completion t)))
+    (match completion
+      ((Pending waiters)
+       (if (a:compare-and-swap (.completion t)
+                               completion
+                               (AboutToPark waiters))
+           (values)
+           (set-about-to-park% t)))
+      ((AboutToPark _)
+       (error "Runtime error: Invalid park request detected."))
+      ((Parked _ _)
+       (error "Runtime error: Invalid park request detected."))
+      ((Cancelled)
+       (error "Runtime error: Invalid park request detected."))
+      ((Completed _)
+       (error "Runtime error: Invalid park request detected."))))
+
+  (inline)
+  (declare set-parked% (GThread :a * Generation -> Void))
+  (define (set-parked% t g)
+    "Set `t` to `Parked` from `AboutToPark`.
+
+Errors if an invalid state transition is detected."
+    (let completion = (a:read (.completion t)))
+    (match completion
+      ((AboutToPark waiters)
+       (if (a:compare-and-swap (.completion t)
+                               completion
+                               (Parked g waiters))
+           (values)
+           (set-about-to-park% t)))
+      ((Pending _)
+       (error "Runtime error: Invalid park detected."))
+      ((Parked _ _)
+       (error "Runtime error: Invalid park detected."))
+      ((Cancelled)
+       (error "Runtime error: Invalid park detected."))
+      ((Completed _)
+       (error "Runtime error: Invalid park detected."))))
+
+  (inline)
+  (declare spin-until-parked% (GThread :a -> GThreadCompletionState :a))
+  (define (spin-until-parked% t)
+    "If t is `AboutToPark`, spin until it is `Parked`. Otherwise, return."
+    (let state = (a:read (.completion t)))
+    (match (a:read (.completion t))
+      ((AboutToPark _)
+       (a:spin-hint)
+       (spin-until-parked% t))
+      (_
+       state)))
 
   (inline)
   (declare cancel-and-notify% (RuntimeState * GThread :a -> Void))
   (define (cancel-and-notify% rs t)
-      "Set `t` to `Cancelled` if `Pending`, and notify any waiters.
+      "Set `t` to `Cancelled` if cancellable, and notify any waiters.
     
 Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
     (let waiters = (try-cancelled% t))
@@ -333,20 +438,8 @@ Cannot cancel a `Cancelled` or `Completed` thread, so those are no-ops."
 failed because `target` has already completed or been stopped.
 
 Sets `waiter.cont` regardless."
-    (let (GThreadBox target) = target-box)
     (write-cont% waiter cont)
-    (rec % ()
-      (let state = (a:read (.completion target)))
-      (match (waiters% state)
-        ((None)
-         False)
-        ((Some waiters)
-         (if (a:compare-and-swap (.completion target)
-                                 state
-                                 (Pending (Cons (GThreadBox waiter)
-                                                waiters)))
-             True
-             (%))))))
+    (append-waiter% target-box (GThreadBox waiter)))
 
   (inline)
   (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
@@ -397,7 +490,11 @@ Sets `waiter.cont` regardless."
              (schedule-cont% rs t cont))))
          ((Stopped)
           (unit-io
-           (cancel-and-notify% rs t)))))))
+           (cancel-and-notify% rs t)))
+         ((ParkRequest g cont)
+          (unit-io
+           (write-cont% t cont)
+           (set-parked% t g)))))))
 
   ;; TODO: Handle shutting down the pool, more gracefully
   (inline)
@@ -455,6 +552,10 @@ Sets `waiter.cont` regardless."
                          (fn ()
                            (match (a:read (.completion t))
                              ((Pending _)
+                              (error "Runtime error: resumed before waiting GThread completed"))
+                             ((AboutToPark _)
+                              (error "Runtime error: resumed before waiting GThread completed"))
+                             ((Parked _ _)
                               (error "Runtime error: resumed before waiting GThread completed"))
                              ((Cancelled)
                               (cont None))
@@ -597,7 +698,84 @@ Sets `waiter.cont` regardless."
   (define (unmask-current-finally finally-thunk)
     (unit-rs (rs)
       (unmask-current-thread-finally!% rs finally-thunk)))
-  
+  )
+
+;;;
+;;; Parking
+;;; 
+
+(coalton-toplevel
+  ;; For full discussion of the parking algorithm, see io/io-impl/io-runtime/runtime
+  ;; and docs/runtime.md.
+  ;; TODO: Add timeout
+  ;; TODO: IoRuntime masks while parked. As such, coalton-io might assume (particularly
+  ;;       in the ParkingSet) that subscriptions are masked. If so, this will have to
+  ;;       mask around subcriptions.
+  (declare park-current-gthread-if!% ((Generation -> Void) * (Void -> Boolean) * SuspendedCont :r
+                                      -> Optional (ExecutionResult :r)))
+  (define (park-current-gthread-if!% with-gen should-park? resume-cont)
+    "Returns (Some (RequestPark <generation>)) if should return to scheduler to park.
+
+Concurrent:
+- Subscription executions are NOT MASKED. Subscriptions must mask appropriately."
+    ;; CONCURRENT:
+    ;; - Stopping is not a race condition. If this function is interrupted, then
+    ;;   instead of returning a ParkRequest, will return a stop to the runner instead.
+    ;;   All other transitions can only be triggered within the worker executing the
+    ;;   GIO. As such, the atomic write at (A) is safe.
+    ;; - Thread state is set to `AboutToPark` before generations are broadcast to
+    ;;   prevent unpark race with the generation.
+    (let (GThreadBox thread) = (current-gthread%))
+    ;; Checkout a new generation for the thread
+    (let new-gen = (c:update! increment-gen (.generation thread)))
+    (set-about-to-park% thread) ;; (A)
+    ;; Run any subscriptions with the new generation
+    (with-gen new-gen)
+    ;; (Re)check the "should I park?" pred now that the subscriptions have processed
+    ;; NOTE: IoThread code has to check for spurious wakeups. Here, the unparker checks
+    ;; the Generation invariants.
+    (if (should-park?)
+        (Some (ParkRequest new-gen resume-cont))
+        None))
+
+  (declare unpark-thread!% (RuntimeState * Generation * GThread :a -> Boolean))
+  (define (unpark-thread!% rs g t)
+    "Attempt to unpark. Returns `True` if unparked, `False` if stale."
+    ;; CONCURRENT:
+    ;; - If spin-until-parked% returns a state that isn't Parked, then the park
+    ;;   with `g` is guaranteed to have already been unparked, because the thread
+    ;;   state is set to AboutToPark before the generation is broadcast via the
+    ;;   subscribes.
+    ;; - It's possible to get preempted and for `t` to park and repark between
+    ;;   spin-until-parked% and the pattern match. However, spin-until-parked%
+    ;;   returns the value observed at the time of the last atomic read. That
+    ;;   is safe to use here because the generation prevents stale wakeups.
+    ;; - If another thread has set Parked->Pending, then that thread is responsible
+    ;;   for scheduling it.
+    ;; - Masks the critical region between setting the Parked->Pending state transition
+    ;;   and scheduling `t`.
+    (match (spin-until-parked% t)
+      ((AboutToPark _)
+       (error "Runtime error: Thread in invalid AboutToPark state."))
+      ((Parked _ _)
+       (mask-current-thread!% rs)
+       (rec % ()
+         (let completion = (a:read (.completion t)))
+         (match completion
+           ((Parked parked-g waiters)
+            (if (== g parked-g)
+                (if (a:compare-and-swap (.completion t)
+                                        completion
+                                        (Pending waiters))
+                    (progn
+                      (schedule% rs (GThreadBox t))
+                      True)
+                    (%))
+                False))
+           (_
+            False))))
+      (_
+       False)))
   )
 
 (defmacro do-run-gio! (cl:&body body)
