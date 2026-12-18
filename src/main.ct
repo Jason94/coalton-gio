@@ -117,8 +117,12 @@ transitions into a state that cannot accept waiters."
            True
            (append-waiter% target waiter)))))
 
+  (repr :native cl:t)
+  (define-type LoopHandle)
+
   ;; TODO: Remove type erasure
   (define-struct RuntimeState
+    (loop-handle    LoopHandle)
     (scheduler-pool (c:Cell Anything)))
 
   (define-type-alias RuntimePool
@@ -177,9 +181,9 @@ transitions into a state that cannot accept waiters."
   ;;; Runtime Types
   ;;; 
 
-  (declare new-runtime-state% (Void -> RuntimeState))
-  (define (new-runtime-state%)
-    (RuntimeState (c:new cl-nil)))
+  (declare new-runtime-state% (LoopHandle -> RuntimeState))
+  (define (new-runtime-state% lp)
+    (RuntimeState lp (c:new cl-nil)))
 
   (inline)
   (declare set-rs-pool! (RuntimeState * RuntimePool -> Void))
@@ -745,8 +749,55 @@ Concurrent:
 ;;; Entry & Runtime Threads
 ;;; 
 
+(cl:defun uv-check (status)
+  (cl:when (cl:minusp status)
+    (cl:error "libuv: ~a (~a)"
+              (uv:uv-err-name status)
+              (uv:uv-strerror status)))
+  status)
+
+(cl:defvar *current-loop* cl:nil)
+
+(cffi:defcallback stop-callback :void
+    ((handle :pointer))
+  (cl:declare (cl:ignore handle))
+  (uv:uv-stop *current-loop*))
+
 (coalton-toplevel
-  (inline)
+
+  (repr :native cl:t)
+  (define-type LibuvHandle)
+  
+  (declare event-loop (MVar LoopHandle * MVar (Void -> Void) -> io:IO Unit))
+  (define (event-loop return-handle return-stop-fn)
+    ;; TODO: Switch this to use a custom allocated loop, not the default loop, to
+    ;;       support cases where multiple run-gio!s are called in the same process.
+    (do
+     (loop-handle <- (wrap-io
+                      (lisp (-> LoopHandle) ()
+                        (uv:uv-default-loop))))
+     (stop-handle <- (wrap-io
+                      (lisp (-> LibuvHandle) ()
+                        (uv:alloc-handle :async))))
+     (wrap-io
+      (lisp (-> :a) (loop-handle stop-handle)
+        (uv:uv-async-init loop-handle stop-handle (cffi:callback stop-callback))))
+     (put-mvar return-handle loop-handle)
+     (put-mvar return-stop-fn (fn ()
+                                (lisp (-> :a) (stop-handle)
+                                  (uv:uv-async-send stop-handle))
+                                (values)))
+     (unit-io
+      (lisp (-> :a) (loop-handle stop-handle)
+        (cl:let ((*current-loop* loop-handle))
+          (cl:unwind-protect
+               (uv:uv-run loop-handle :run-default)
+            (uv:uv-close stop-handle (cffi:null-pointer))
+            (uv:uv-run loop-handle :run-default)
+            (uv:free-handle stop-handle)
+            (uv-check (uv:uv-loop-close loop-handle))))))))
+    
+  
   (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
   (define (run-op% rs)
     ;; CONCURRENT:
@@ -811,8 +862,13 @@ Concurrent:
   (declare run-gio! (forall (:a) (GIO :a -> :a)))
   (define (run-gio! op)
     (io:do-run-io!
+      (loop-handle <- new-empty-mvar)
+      (end-loop-fn <- new-empty-mvar)
       (result <- new-empty-mvar)
-      (runtime-state <- (wrap-io (new-runtime-state%)))
+      (event-thread <- (t:fork-thread (event-loop loop-handle end-loop-fn)))
+      (loop-handle <- (take-mvar loop-handle))
+      (end-loop-fn <- (take-mvar end-loop-fn))
+      (runtime-state <- (wrap-io (new-runtime-state% loop-handle)))
       (pool <- (wp:new-worker-pool (run-op% runtime-state)
                                    :n-threads 4))
       (unit-io (set-rs-pool! runtime-state pool))
@@ -830,7 +886,9 @@ Concurrent:
                  runtime-state)))))
       (result <- (take-mvar result))
       (wp:request-shutdown pool)
+      (unit-io (end-loop-fn))
       (t:await pool)
+      (t:await event-thread)
       (pure result)))
   )
 
@@ -844,17 +902,6 @@ Concurrent:
   (define (main)
     (do-run-gio!
       (write-line "HI")
-      (t <- (fork 
-             (rec % ()
-               (do
-                (write-line "Forked thread!")
-                (%)))))
-      (mask t)
-      (stop t)
-      (unit-io
-       (write-line-sync% "Press enter to stop thread..."))
-      read-line
-      (unmask t)
       (unit-io
        (write-line-sync% "BYE"))))
   )
