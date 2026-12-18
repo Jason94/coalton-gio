@@ -6,7 +6,10 @@
    #:io/utils
    #:io/monad-io
    #:io/conc/mvar
-   #:io/term)
+   #:io/term
+   #:io/conc/queues
+   #:io/conc/queues/unbounded-mpmc
+   )
   (:import-from #:io/classes/thread
    #:Generation
    #:increment-gen)
@@ -34,11 +37,43 @@
    (:io #:io/simple-io)
    (:wp #:io/conc/worker-pool)
    (:t #:io/thread)
+   (:io-lp #:io/simple-io/loops)
    ))
 
 (cl:in-package #:coalton-gio)
 
 (named-readtables:in-readtable coalton:coalton)
+
+;;;
+;;; Libuv Wrapping
+;;; 
+
+(coalton-toplevel
+
+  (repr :native cl:t)
+  (define-type LoopHandle)
+
+  (repr :native cl:t)
+  (define-type LibuvHandle)
+
+  (define-type-alias LibuvQueue (UnboundedMpmcQueue (LoopHandle -> Void)))
+
+  (inline)
+  (declare new-timer-handle (Void -> LibuvHandle))
+  (define (new-timer-handle)
+    (lisp (-> LibuvHandle) ()
+      (uv:alloc-handle :timer)))
+
+  (inline)
+  (declare libuv-start-timer (LibuvHandle * (Void -> Void) * UFix -> (LoopHandle -> Void)))
+  (define (libuv-start-timer timer-handle thunk ms)
+    (fn (lp)
+      (trace "STARTING TIMER")
+      (lisp (-> :a) (timer-handle thunk ms lp)
+        (uv:uv-timer-init lp timer-handle)
+        (uv:uv-timer-start timer-handle thunk ms 0))
+      (values)))
+  )
 
 ;;;
 ;;; Core Types
@@ -117,12 +152,13 @@ transitions into a state that cannot accept waiters."
            True
            (append-waiter% target waiter)))))
 
-  (repr :native cl:t)
-  (define-type LoopHandle)
-
   ;; TODO: Remove type erasure
   (define-struct RuntimeState
+    ;; Event Loop
     (loop-handle    LoopHandle)
+    (async-handle   LibuvHandle)
+    (libuv-queue    LibuvQueue)
+    ;; Computations Scheduler
     (scheduler-pool (c:Cell Anything)))
 
   (define-type-alias RuntimePool
@@ -181,9 +217,9 @@ transitions into a state that cannot accept waiters."
   ;;; Runtime Types
   ;;; 
 
-  (declare new-runtime-state% (LoopHandle -> RuntimeState))
-  (define (new-runtime-state% lp)
-    (RuntimeState lp (c:new cl-nil)))
+  (declare new-runtime-state% (LoopHandle * LibuvHandle * LibuvQueue -> RuntimeState))
+  (define (new-runtime-state% lp async-handle queue)
+    (RuntimeState lp async-handle queue (c:new cl-nil)))
 
   (inline)
   (declare set-rs-pool! (RuntimeState * RuntimePool -> Void))
@@ -503,22 +539,27 @@ Sets `waiter.cont` regardless."
   (define (join-thread t)
     (GIO%
      (fn (cont term _)
-       (term (JoinResult (GThreadBox t)
-                         (fn ()
-                           (match (a:read (.completion t))
-                             ((Pending _)
-                              (error "Runtime error: resumed before waiting GThread completed"))
-                             ((AboutToPark _ _)
-                              (error "Runtime error: resumed before waiting GThread completed"))
-                             ((AbortParking _)
-                              (error "Runtime error: resumed before waiting GThread completed"))
-                             ((Parked _ _)
-                              (error "Runtime error: resumed before waiting GThread completed"))
-                             ((Cancelled)
-                              (cont None))
-                             ((Completed a)
-                              (cont (Some a))))))))))
-       
+       (match (a:read (.completion t))
+         ((Cancelled)
+          (cont None))
+         ((Completed a)
+          (cont (Some a)))
+         (_
+          (term (JoinResult (GThreadBox t)
+                            (fn ()
+                              (match (a:read (.completion t))
+                                ((Pending _)
+                                 (error "Runtime error: resumed before waiting GThread completed"))
+                                ((AboutToPark _ _)
+                                 (error "Runtime error: resumed before waiting GThread completed"))
+                                ((AbortParking _)
+                                 (error "Runtime error: resumed before waiting GThread completed"))
+                                ((Parked _ _)
+                                 (error "Runtime error: resumed before waiting GThread completed"))
+                                ((Cancelled)
+                                 (cont None))
+                                ((Completed a)
+                                 (cont (Some a))))))))))))
   )
 
 ;; TODO: Verify this on development mode...
@@ -700,16 +741,17 @@ Concurrent:
           (unmask-current-thread!% rs)
           None)))
 
-  (declare unpark-thread!% (RuntimeState * Generation * GThread :a -> Boolean))
-  (define (unpark-thread!% rs g t)
-    "Attempt to unpark. Returns `True` if unparked, `False` if stale."
+  (declare unpark-thread-masked!% (RuntimeState * Generation * GThread :a -> Boolean))
+  (define (unpark-thread-masked!% rs g t)
+    "Attempt to unpark. Returns `True` if unparked, `False` if stale.
+
+Concurrent:
+- Assumes thread is masked"
     ;; CONCURRENT:
     ;; - If another thread has set AboutToPark->Anything, except Parked, then this unpark
     ;;   action is stale.
     ;; - If another thread has set Parked->Pending, then that thread is responsible
     ;;   for scheduling it.
-    ;; - Masks the critical region between setting the Parked->Pending state transition
-    ;;   and scheduling `t`.
     ;; - Does not need to mask on the AboutToPark path.
     (let completion = (a:read (.completion t)))
     (match completion
@@ -722,27 +764,31 @@ Concurrent:
                (unpark-thread!% rs g t))
            False))
       ((Parked _ _)
-       (mask-current-thread!% rs)
-       (let result =
-         (rec % ()
-           (let completion = (a:read (.completion t)))
-           (match completion
-             ((Parked parked-g waiters)
-              (if (== g parked-g)
-                  (if (a:compare-and-swap (.completion t)
-                                          completion
-                                          (Pending waiters))
-                      (progn
-                        (schedule% rs (GThreadBox t))
-                        True)
-                      (%))
-                  False))
-             (_
-              False))))
-       (unmask-current-thread!% rs)
-       result)
+       (rec % ()
+         (let completion = (a:read (.completion t)))
+         (match completion
+           ((Parked parked-g waiters)
+            (if (== g parked-g)
+                (if (a:compare-and-swap (.completion t)
+                                        completion
+                                        (Pending waiters))
+                    (progn
+                      (schedule% rs (GThreadBox t))
+                      True)
+                    (%))
+                False))
+           (_
+            False))))
       (_
        False)))
+
+  (declare unpark-thread!% (RuntimeState * Generation * GThread :a -> Boolean))
+  (define (unpark-thread!% rs g t)
+    "Attempt to unpark. Returns `True` if unparked, `False` if stale."
+    (mask-current-thread!% rs)
+    (let result = (unpark-thread-masked!% rs g t))
+    (unmask-current-thread!% rs)
+    result)
   )
 
 ;;;
@@ -758,6 +804,80 @@ Concurrent:
 
 (cl:defvar *current-loop* cl:nil)
 
+(coalton-toplevel
+  (declare *current-libuv-queue* LibuvQueue)
+  (define *current-libuv-queue* (noinline (from-anything cl-nil)))
+
+  (inline)
+  (declare submit-libuv-thunk!% (RuntimeState * (LoopHandle -> Void) -> Void))
+  (define (submit-libuv-thunk!% rs thunk)
+    "Submit a thunk to the LibuvQueue from a worker thread."
+    ;; CONCURRENT:
+    ;; - This will mask and unmask the underlying IO worker thread in the computation
+    ;;   worker pool. But that's fine, they can do that, and it will prevent some races
+    ;;   with trying to shutdown the pool while the event loop is draining the queue.
+    (trace "SUBMITTING LIBUV THUNK")
+    (run-unsafe!
+     (the (io:IO Unit)
+          (enqueue thunk (.libuv-queue rs))))
+    (let async-handle = (.async-handle rs))
+    (trace "SENDING LIBUV ASYNC HANDLE")
+    (lisp (-> :a) (async-handle)
+      (uv:uv-async-send async-handle))
+    (values))
+
+  (inline)
+  (declare process-libuv-queue (LoopHandle -> Void))
+  (define (process-libuv-queue lp)
+    (let queue = *current-libuv-queue*)
+    (trace "PROCESSING LIBUV QUEUE")
+    (run-unsafe!
+     (io-lp:do-while-val-io (f (try-dequeue queue))
+       (unit-io
+        (f lp))))
+    (values))
+  )
+
+(cffi:defcallback on-close :void
+    ((handle :pointer))
+  (cffi:foreign-free handle))
+
+(cl:defun close-handle (handle)
+  (uv:uv-close handle (cffi:callback on-close)))
+
+;; Libuv's event loop is not threadsafe and it doesn't provide async registration for handlers.
+;; To interact with the loop, particularly for registering new handlers, you have to go through
+;; this (annoying) process:
+;; 1. Allocate a closure to do what you want to the loop
+;; 2. Submit that closure into a threadsafe queue
+;; 3. Send an async callback handle (the only way that libuv is threadsafe) that triggers a queue drain
+;; 4. On the next loop, the libuv loop thread will drain the queue
+
+(cffi:defcallback loop-callback :void
+    ((handle :pointer))
+  (cl:declare (cl:ignore handle))
+  (cl:format cl:t "ENTERED LOOP CALLBACK - COMPILATION TOKEN 3")
+  ;; (cl:finish-output)
+  ;; (cl:format cl:t "~&LOOP: ~s~%" *current-loop*)
+  ;; (cl:finish-output)
+  ;; (cl:format cl:t "QUEUE: ~s~%" *current-libuv-queue*)
+  ;; (cl:finish-output)
+  (cl:format cl:t "-START-")
+  (cl:format cl:t "LOOP BOUND: ~s QUEUE BOUND: ~s~%"
+             (cl:boundp '*current-loop*)
+             (cl:boundp '*current-libuv-queue*))
+  (cl:format cl:t "LOOP NULL: ~s QUEUE NULL: ~s~%"
+             (cl:null *current-loop*)
+             (cl:null *current-libuv-queue*))
+  ;; (cl:format cl:t "~&LOOP: ~s QUEUE: ~s~%"
+  ;;            *current-loop*
+  ;;            *current-libuv-queue*)
+  (cl:format cl:t "-END-")
+  (cl:finish-output)
+  (coalton (process-libuv-queue (lisp (-> LoopHandle) ()
+                                  *current-loop*))))
+
+;; TODO: Convert this to just use loop-callback
 (cffi:defcallback stop-callback :void
     ((handle :pointer))
   (cl:declare (cl:ignore handle))
@@ -765,38 +885,49 @@ Concurrent:
 
 (coalton-toplevel
 
-  (repr :native cl:t)
-  (define-type LibuvHandle)
-  
-  (declare event-loop (MVar LoopHandle * MVar (Void -> Void) -> io:IO Unit))
-  (define (event-loop return-handle return-stop-fn)
+  (define-struct EventData
+    (loop-handle  LoopHandle)
+    (async-handle LibuvHandle)
+    (libuv-queue  LibuvQueue)
+    (stop-fn      (Void -> Void)))
+
+  (declare event-loop (MVar EventData -> io:IO Unit))
+  (define (event-loop return-event-data)
     ;; TODO: Switch this to use a custom allocated loop, not the default loop, to
     ;;       support cases where multiple run-gio!s are called in the same process.
     (do
      (loop-handle <- (wrap-io
                       (lisp (-> LoopHandle) ()
                         (uv:uv-default-loop))))
+     (async-handle <- (wrap-io
+                       (lisp (-> LibuvHandle) ()
+                         (uv:alloc-handle :async))))
      (stop-handle <- (wrap-io
                       (lisp (-> LibuvHandle) ()
                         (uv:alloc-handle :async))))
+     (libuv-queue <- new-unbounded-mpmc-queue)
      (wrap-io
-      (lisp (-> :a) (loop-handle stop-handle)
+      (lisp (-> :a) (loop-handle async-handle stop-handle)
+        (uv:uv-async-init loop-handle async-handle (cffi:callback loop-callback))
         (uv:uv-async-init loop-handle stop-handle (cffi:callback stop-callback))))
-     (put-mvar return-handle loop-handle)
-     (put-mvar return-stop-fn (fn ()
-                                (lisp (-> :a) (stop-handle)
-                                  (uv:uv-async-send stop-handle))
-                                (values)))
+     (let event-data = (EventData loop-handle
+                                  async-handle
+                                  libuv-queue
+                                  (fn ()
+                                    (lisp (-> :a) (stop-handle)
+                                      (uv:uv-async-send stop-handle))
+                                    (values))))
+     (put-mvar return-event-data event-data)
      (unit-io
-      (lisp (-> :a) (loop-handle stop-handle)
-        (cl:let ((*current-loop* loop-handle))
-          (cl:unwind-protect
-               (uv:uv-run loop-handle :run-default)
-            (uv:uv-close stop-handle (cffi:null-pointer))
-            (uv:uv-run loop-handle :run-default)
-            (uv:free-handle stop-handle)
-            (uv-check (uv:uv-loop-close loop-handle))))))))
-    
+      (dynamic-bind ((*current-libuv-queue* libuv-queue))
+        (lisp (-> :a) (loop-handle stop-handle)
+          (cl:let ((*current-loop* loop-handle))
+            (cl:unwind-protect
+                 (uv:uv-run loop-handle :run-default)
+              (uv:uv-close stop-handle (cffi:null-pointer))
+              (uv:uv-run loop-handle :run-default)
+              (uv:free-handle stop-handle)
+              (uv-check (uv:uv-loop-close loop-handle)))))))))
   
   (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
   (define (run-op% rs)
@@ -862,13 +993,12 @@ Concurrent:
   (declare run-gio! (forall (:a) (GIO :a -> :a)))
   (define (run-gio! op)
     (io:do-run-io!
-      (loop-handle <- new-empty-mvar)
-      (end-loop-fn <- new-empty-mvar)
+      (event-data <- new-empty-mvar)
       (result <- new-empty-mvar)
-      (event-thread <- (t:fork-thread (event-loop loop-handle end-loop-fn)))
-      (loop-handle <- (take-mvar loop-handle))
-      (end-loop-fn <- (take-mvar end-loop-fn))
-      (runtime-state <- (wrap-io (new-runtime-state% loop-handle)))
+      (event-thread <- (t:fork-thread (event-loop event-data)))
+      ((EventData loop-handle async-handle libuv-queue end-loop-fn) <-
+       (take-mvar event-data))
+      (runtime-state <- (wrap-io (new-runtime-state% loop-handle async-handle libuv-queue)))
       (pool <- (wp:new-worker-pool (run-op% runtime-state)
                                    :n-threads 4))
       (unit-io (set-rs-pool! runtime-state pool))
@@ -892,6 +1022,47 @@ Concurrent:
       (pure result)))
   )
 
+;;;
+;;; Sleeping
+;;; 
+
+(coalton-toplevel
+
+  (inline)
+  (declare sleep (UFix -> GIO Unit))
+  (define (sleep ms)
+    ;; CONCURRENT:
+    ;; - It's safe to call unpark-thread-masked!% unmasked from the event loop
+    (GIO%
+     (fn (cont term rs)
+       (let timer = (new-timer-handle))
+       (match
+           (park-current-gthread-if!%
+            rs
+            (fn (gen)
+              (let (GThreadBox t) = (current-gthread%))
+              (submit-libuv-thunk!% rs
+                                    (libuv-start-timer timer
+                                                       (fn ()
+                                                         (trace "HELLO")
+                                                         (unpark-thread-masked!% rs
+                                                                                 gen
+                                                                                 t)
+                                                         (values))
+                                                       ms)))
+            ƒ.True
+            ƒ.(cont Unit))
+         ((Some ex-res)
+          (term ex-res))
+         ((None)
+          (error "Runtime error: Sleep should never fail to park"))))))
+  )
+
+
+;;;
+;;; Convenience Macros
+;;; 
+
 (defmacro do-run-gio! (cl:&body body)
   `(run-gio!
     (do
@@ -902,6 +1073,7 @@ Concurrent:
   (define (main)
     (do-run-gio!
       (write-line "HI")
+      (sleep 100)
       (unit-io
        (write-line-sync% "BYE"))))
   )
