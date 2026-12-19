@@ -1,0 +1,116 @@
+(cl:defpackage #:gio/slab
+  (:use
+   #:coalton
+   #:coalton-prelude
+   )
+  (:export
+   #:slab%
+   #:make-slab%
+   #:push%
+   #:take%
+
+   #:Slab
+   #:new-slab
+   #:push!
+   #:take!
+   ))
+
+(cl:in-package #:gio/slab)
+
+(cl:declaim (cl:optimize (cl:speed 3) (cl:debug 0) (cl:safety 0)))
+
+(named-readtables:in-readtable coalton:coalton)
+
+;; Libuv can only pass data along with an event through the cffi. That has two main
+;; restrictions:
+;;
+;; 1. Objects passed must be stable in memory. The garbage collector can move memory
+;;    around, so it isn't safe to pass general CL objects through. (Some implementations,
+;;    like SBCL, can pin memory addresses, but this is a pain and not portable.)
+;; 
+;; 2. It can't call Common Lisp closures directly anyway, and the functional style of
+;;    the program often wants that capability.
+;;
+;; The solution is to use a data structure called a "Slab" which is sort of similar to
+;; a RingBuffer (it's not a ring buffer, but it's similar in the sense that it can
+;; efficiently reuse a linear memory space as objects are added and removed over time).
+;; 
+;; The slab stores the actual CL objects, and Libuv receives the integer index of the
+;; object in the slab.
+;;
+;; CONCURRENT:
+;; The slab is NOT threadsafe! It should only ever be used on the Libuv thread. The general
+;; pattern is:
+;; 1. Worker thread allocates the handle. It inserts a closure over the handle and
+;;    associated data into the Libuv queue.
+;; 2. The worker thread submits an async queue process event.
+;; 3. The event thread picks up the process event. It drains the queue, running each of the
+;;    closures *on the event thread*.
+;; 4. Each closure stores the appropriate CL data into the appropriate slab, receiving its
+;;    index. Then it attaches the handle with the event loop, and attaches the slab index
+;;    to the handle's libuv data field.
+
+(cl:defstruct slab%
+  (slots (cl:make-array 1024
+                        :adjustable cl:t
+                        :fill-pointer 0)
+         :type (cl:vector cl:t))
+  (free-head cl:nil
+             :type (cl:or cl:null cl:fixnum)))
+
+(cl:declaim (cl:inline slab%-slots slab%-free-head))
+
+(cl:declaim (cl:inline push%)
+            (cl:ftype (cl:function (slab% cl:t)
+                                   (cl:values cl:fixnum cl:&optional))
+                      push%))
+(cl:defun push% (slab x)
+  "Push `x` into `slab`. Returns the index of `x`."
+  (cl:let ((free-head (slab%-free-head slab))
+           (slots (slab%-slots slab)))
+    (cl:if free-head
+      (cl:progn
+        (cl:setf (slab%-free-head slab)
+                 (cl:aref slots free-head))
+        (cl:setf (cl:aref slots free-head)
+                 x)
+        free-head)
+      (cl:progn
+        (cl:vector-push-extend x slots
+                               (cl:array-total-size slots))
+        (cl:1- (cl:length slots))))))
+
+(cl:declaim (cl:inline take%)
+            (cl:ftype (cl:function (slab% cl:fixnum)
+                                   (cl:values cl:t cl:&optional))
+                      take%))
+(cl:defun take% (slab i)
+  "Retrieve an item from `slab` at index `i`."
+  (cl:let* ((slots (slab%-slots slab))
+            (x (cl:aref slots i)))
+    (cl:setf (cl:aref slots i) (slab%-free-head slab))
+    (cl:setf (slab%-free-head slab) i)
+    x))
+
+(coalton-toplevel
+  (repr :native slab%)
+  (define-type (Slab :a))
+
+  (inline)
+  (declare new-slab (Void -> Slab :a))
+  (define (new-slab)
+    (lisp (-> Slab :a) ()
+      (make-slab%)))
+
+  (inline)
+  (declare push! (Slab :a * :a -> UFix))
+  (define (push! sb x)
+    (lisp (-> UFix) (sb x)
+      (push% sb x)))
+
+  (inline)
+  (declare take! (Slab :a * UFix -> :a))
+  (define (take! sb i)
+    (lisp (-> :a) (sb i)
+      (take% sb i)))
+  )

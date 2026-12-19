@@ -9,6 +9,7 @@
    #:io/term
    #:io/conc/queues
    #:io/conc/queues/unbounded-mpmc
+   #:gio/slab
    )
   (:import-from #:io/classes/thread
    #:Generation
@@ -45,11 +46,14 @@
 (named-readtables:in-readtable coalton:coalton)
 
 ;;;
-;;; Libuv Wrapping
-;;; 
+;;; Core Types
+;;;
 
 (coalton-toplevel
 
+  ;;;
+  ;;; Libuv Types
+  
   (repr :native cl:t)
   (define-type LoopHandle)
 
@@ -58,28 +62,9 @@
 
   (define-type-alias LibuvQueue (UnboundedMpmcQueue (LoopHandle -> Void)))
 
-  (inline)
-  (declare new-timer-handle (Void -> LibuvHandle))
-  (define (new-timer-handle)
-    (lisp (-> LibuvHandle) ()
-      (uv:alloc-handle :timer)))
-
-  (inline)
-  (declare libuv-start-timer (LibuvHandle * (Void -> Void) * UFix -> (LoopHandle -> Void)))
-  (define (libuv-start-timer timer-handle thunk ms)
-    (fn (lp)
-      (trace "STARTING TIMER")
-      (lisp (-> :a) (timer-handle thunk ms lp)
-        (uv:uv-timer-init lp timer-handle)
-        (uv:uv-timer-start timer-handle thunk ms 0))
-      (values)))
-  )
-
-;;;
-;;; Core Types
-;;;
-
-(coalton-toplevel
+  ;;;
+  ;;; GIO Types
+  ;;; 
 
   (define-type (ExecutionResult :r)
     (RequestSchedule (SuspendedCont :r))
@@ -152,7 +137,7 @@ transitions into a state that cannot accept waiters."
            True
            (append-waiter% target waiter)))))
 
-  ;; TODO: Remove type erasure
+  ;; TODO: Remove scheduler type erasure
   (define-struct RuntimeState
     ;; Event Loop
     (loop-handle    LoopHandle)
@@ -219,7 +204,10 @@ transitions into a state that cannot accept waiters."
 
   (declare new-runtime-state% (LoopHandle * LibuvHandle * LibuvQueue -> RuntimeState))
   (define (new-runtime-state% lp async-handle queue)
-    (RuntimeState lp async-handle queue (c:new cl-nil)))
+    (RuntimeState lp
+                  async-handle
+                  queue
+                  (c:new cl-nil)))
 
   (inline)
   (declare set-rs-pool! (RuntimeState * RuntimePool -> Void))
@@ -761,7 +749,7 @@ Concurrent:
                                    completion
                                    (AbortParking waiters))
                True
-               (unpark-thread!% rs g t))
+               (unpark-thread-masked!% rs g t))
            False))
       ((Parked _ _)
        (rec % ()
@@ -792,7 +780,7 @@ Concurrent:
   )
 
 ;;;
-;;; Entry & Runtime Threads
+;;; Libuv & Event Thread
 ;;; 
 
 (cl:defun uv-check (status)
@@ -802,11 +790,43 @@ Concurrent:
               (uv:uv-strerror status)))
   status)
 
+;; Event global dynamic vars
+
 (cl:defvar *current-loop* cl:nil)
 
 (coalton-toplevel
   (declare *current-libuv-queue* LibuvQueue)
   (define *current-libuv-queue* (noinline (from-anything cl-nil)))
+
+  (declare *current-async-slab* (Slab (Void -> Void)))
+  (define *current-async-slab* (noinline (from-anything cl-nil)))
+  )
+  
+(coalton-toplevel
+
+
+  (inline)
+  (declare new-timer-handle (Void -> LibuvHandle))
+  (define (new-timer-handle)
+    (lisp (-> LibuvHandle) ()
+      (uv:alloc-handle :timer)))
+
+  (inline)
+  (declare libuv-start-timer (LibuvHandle * (Void -> Void) * UFix
+                              -> (LoopHandle -> Void)))
+  (define (libuv-start-timer timer-handle thunk ms)
+    (fn (lp)
+      (let thunk-index = (push! *current-async-slab* thunk))
+      (lisp (-> :a) (timer-handle thunk-index ms lp)
+        (uv-check (uv:uv-timer-init lp timer-handle))
+        (cl:setf (uv-a:uv-handle-s-data timer-handle)
+                 (cffi:make-pointer thunk-index))
+        (uv-check
+         (uv:uv-timer-start timer-handle (cffi:callback async-thunk-callback) ms 0)))
+      (values)))
+  )
+
+(coalton-toplevel
 
   (inline)
   (declare submit-libuv-thunk!% (RuntimeState * (LoopHandle -> Void) -> Void))
@@ -816,12 +836,10 @@ Concurrent:
     ;; - This will mask and unmask the underlying IO worker thread in the computation
     ;;   worker pool. But that's fine, they can do that, and it will prevent some races
     ;;   with trying to shutdown the pool while the event loop is draining the queue.
-    (trace "SUBMITTING LIBUV THUNK")
     (run-unsafe!
      (the (io:IO Unit)
           (enqueue thunk (.libuv-queue rs))))
     (let async-handle = (.async-handle rs))
-    (trace "SENDING LIBUV ASYNC HANDLE")
     (lisp (-> :a) (async-handle)
       (uv:uv-async-send async-handle))
     (values))
@@ -830,7 +848,6 @@ Concurrent:
   (declare process-libuv-queue (LoopHandle -> Void))
   (define (process-libuv-queue lp)
     (let queue = *current-libuv-queue*)
-    (trace "PROCESSING LIBUV QUEUE")
     (run-unsafe!
      (io-lp:do-while-val-io (f (try-dequeue queue))
        (unit-io
@@ -856,26 +873,19 @@ Concurrent:
 (cffi:defcallback loop-callback :void
     ((handle :pointer))
   (cl:declare (cl:ignore handle))
-  (cl:format cl:t "ENTERED LOOP CALLBACK - COMPILATION TOKEN 3")
-  ;; (cl:finish-output)
-  ;; (cl:format cl:t "~&LOOP: ~s~%" *current-loop*)
-  ;; (cl:finish-output)
-  ;; (cl:format cl:t "QUEUE: ~s~%" *current-libuv-queue*)
-  ;; (cl:finish-output)
-  (cl:format cl:t "-START-")
-  (cl:format cl:t "LOOP BOUND: ~s QUEUE BOUND: ~s~%"
-             (cl:boundp '*current-loop*)
-             (cl:boundp '*current-libuv-queue*))
-  (cl:format cl:t "LOOP NULL: ~s QUEUE NULL: ~s~%"
-             (cl:null *current-loop*)
-             (cl:null *current-libuv-queue*))
-  ;; (cl:format cl:t "~&LOOP: ~s QUEUE: ~s~%"
-  ;;            *current-loop*
-  ;;            *current-libuv-queue*)
-  (cl:format cl:t "-END-")
-  (cl:finish-output)
   (coalton (process-libuv-queue (lisp (-> LoopHandle) ()
                                   *current-loop*))))
+
+;; Call an async thunk stored in the async slab, with index attached as the pointer
+;; address in the handle's data.
+(cffi:defcallback async-thunk-callback :void
+    ((handle :pointer))
+  (cl:let* ((i (cffi:pointer-address
+                (uv-a:uv-handle-s-data handle)))
+            (thunk (take% *current-async-slab* i)))
+    (cl:unwind-protect
+         (cl:funcall thunk)
+      (close-handle handle))))
 
 ;; TODO: Convert this to just use loop-callback
 (cffi:defcallback stop-callback :void
@@ -906,6 +916,7 @@ Concurrent:
                       (lisp (-> LibuvHandle) ()
                         (uv:alloc-handle :async))))
      (libuv-queue <- new-unbounded-mpmc-queue)
+     (async-slab <- (wrap-io (new-slab)))
      (wrap-io
       (lisp (-> :a) (loop-handle async-handle stop-handle)
         (uv:uv-async-init loop-handle async-handle (cffi:callback loop-callback))
@@ -919,15 +930,23 @@ Concurrent:
                                     (values))))
      (put-mvar return-event-data event-data)
      (unit-io
-      (dynamic-bind ((*current-libuv-queue* libuv-queue))
-        (lisp (-> :a) (loop-handle stop-handle)
+      (dynamic-bind ((*current-libuv-queue* libuv-queue)
+                     (*current-async-slab* async-slab))
+        (lisp (-> :a) (loop-handle async-handle stop-handle)
           (cl:let ((*current-loop* loop-handle))
             (cl:unwind-protect
                  (uv:uv-run loop-handle :run-default)
-              (uv:uv-close stop-handle (cffi:null-pointer))
+              (close-handle async-handle)
+              (close-handle stop-handle)
               (uv:uv-run loop-handle :run-default)
-              (uv:free-handle stop-handle)
               (uv-check (uv:uv-loop-close loop-handle)))))))))
+  )
+
+;;;
+;;; Entry & Runtime Threads
+;;; 
+
+(coalton-toplevel
   
   (declare run-op% (RuntimeState -> (GThreadBox -> io:IO Unit)))
   (define (run-op% rs)
@@ -1044,7 +1063,6 @@ Concurrent:
               (submit-libuv-thunk!% rs
                                     (libuv-start-timer timer
                                                        (fn ()
-                                                         (trace "HELLO")
                                                          (unpark-thread-masked!% rs
                                                                                  gen
                                                                                  t)

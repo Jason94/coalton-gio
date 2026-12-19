@@ -5,6 +5,7 @@
   :serial t
   :components
   (
-    (:ct-file "main")
+   (:ct-file "slab")
+   (:ct-file "main")
   )
 )
