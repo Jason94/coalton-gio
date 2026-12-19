@@ -1090,10 +1090,29 @@ Concurrent:
   (declare main (Void -> Unit))
   (define (main)
     (do-run-gio!
-      (write-line "HI")
-      (sleep 100)
+      (t <- (fork
+             (lp:do-loop-while
+               (write-line "<t1  > Hello from thread")
+               (sleep 100)
+               (pure True))))
+      (sleep 1000)
+      (stop t)
+      (result <- (join-thread t))
       (unit-io
-       (write-line-sync% "BYE"))))
+       (traceobject "<main> result" result))
+      (t2 <- (fork
+              (do
+               (write-line "<t2  > masking")
+               mask-current
+               (write-line "<t2  > sleeping")
+               (sleep 500)
+               (pure "t2 finished!"))))
+      (write-line "<main> Waiting for t2 to mask...")
+      (sleep 100)
+      (write-line "<main> Trying to stop t2")
+      (stop t2)
+      (result2 <- (join-thread t2))
+      (write-line (f:format f:Str "<main> result2: ~a" result2))))
   )
 
 ;; (coalton (main))
